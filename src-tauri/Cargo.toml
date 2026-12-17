@@ -26,4 +26,4 @@ thiserror = "2.0"
 windows = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
 
 [dev-dependencies]
-rand = "0.9"
+rand = "0.10"
