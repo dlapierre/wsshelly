@@ -35,3 +35,27 @@ test('connectSession transmet la taille réelle du terminal et resynchronise apr
 test("la duplication de session est câblée dans l'interface", () => {
   assert.match(appJs, /invoke\('duplicate_session'/);
 });
+
+test("l'annulation de connexion est distinguée du succès Tauri (null)", () => {
+  const start = appJs.indexOf('async function connectSession');
+  const end = appJs.indexOf('function renderTabs', start);
+  assert.ok(start > 0 && end > start);
+  const body = appJs.slice(start, end);
+  assert.match(body, /if \(result === false\)/);
+  assert.doesNotMatch(body, /if \(result === null\)/);
+});
+
+test("l'écran d'accueil est au-dessus de la zone des terminaux (les clics atteignent le bouton)", () => {
+  const css = readFileSync(path.join(root, 'src/styles.css'), 'utf8');
+  const zIndexOf = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+    if (!m) return null;
+    const z = /z-index:\s*(-?\d+)/.exec(m[1]);
+    return z ? Number(z[1]) : 0;
+  };
+  const welcome = zIndexOf('.welcome');
+  const terminals = zIndexOf('.terminals');
+  assert.ok(welcome !== null && terminals !== null, 'règles .welcome et .terminals introuvables');
+  assert.ok(welcome > terminals, `z-index .welcome (${welcome}) doit être supérieur à .terminals (${terminals})`);
+});

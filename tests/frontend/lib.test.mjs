@@ -67,7 +67,7 @@ test('connectFlow resends typed password after unknown host key acceptance', asy
     askPassword: async (s) => { asked.push(s.id); return { password: 'pw', remember: true }; },
     confirmHostKey: async (detail) => detail.fingerprint === 'SHA256:x',
   });
-  assert.equal(result, 'ok');
+  assert.equal(result, true);
   assert.deepEqual(asked, [7]);
   assert.deepEqual(calls.map(c => c.args), [
     { sessionId: 7, acceptHostKey: false, password: null, rememberPassword: true, cols: 100, rows: 30 },
@@ -84,14 +84,14 @@ test('connectFlow with stored password never asks for one', async () => {
     return 'ok';
   };
   const result = await connectFlow({ session: { id: 1 }, invoke, cols: 80, rows: 24, askPassword: async () => { throw new Error('ne doit pas être appelé'); }, confirmHostKey: async () => true });
-  assert.equal(result, 'ok');
+  assert.equal(result, true);
   assert.deepEqual(calls, [
     { sessionId: 1, acceptHostKey: false, password: null, rememberPassword: true, cols: 80, rows: 24 },
     { sessionId: 1, acceptHostKey: true, password: null, rememberPassword: true, cols: 80, rows: 24 },
   ]);
 });
 
-test('connectFlow returns null on cancel and throws on mismatch', async () => {
+test('connectFlow returns false on cancel and throws on mismatch', async () => {
   let confirmCalled = false;
   const cancelled = await connectFlow({
     session: { id: 1 },
@@ -101,7 +101,7 @@ test('connectFlow returns null on cancel and throws on mismatch', async () => {
     askPassword: async () => null,
     confirmHostKey: async () => { confirmCalled = true; return true; },
   });
-  assert.equal(cancelled, null);
+  assert.equal(cancelled, false);
   assert.equal(confirmCalled, false);
   await assert.rejects(
     connectFlow({
@@ -115,4 +115,16 @@ test('connectFlow returns null on cancel and throws on mismatch', async () => {
     (e) => e.code === 'host_key_mismatch',
   );
   assert.equal(confirmCalled, false);
+});
+
+test('connectFlow treats a null invoke result (Tauri unit success) as success', async () => {
+  const result = await connectFlow({
+    session: { id: 1 },
+    cols: 80,
+    rows: 24,
+    invoke: async () => null,
+    askPassword: async () => { throw new Error('ne doit pas être appelé'); },
+    confirmHostKey: async () => true,
+  });
+  assert.equal(result, true);
 });

@@ -680,7 +680,7 @@ async function connectSession(session) {
       askPassword: (target) => askPassword(target),
       confirmHostKey: (detail) => confirmHostKey(session, detail),
     });
-    if (result === null) {
+    if (result === false) {
       disposeTab(id);
       return;
     }

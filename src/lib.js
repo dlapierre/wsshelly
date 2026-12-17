@@ -94,7 +94,9 @@ export function encodeBase64(text) {
 
 /**
  * Enchaîne ssh_connect avec les dialogues nécessaires :
- * mot de passe manquant, clé d'hôte inconnue. Retourne null si l'utilisateur annule.
+ * mot de passe manquant, clé d'hôte inconnue.
+ * Retourne `true` si la connexion est établie, `false` si l'utilisateur annule.
+ * (Ne jamais renvoyer le résultat brut d'invoke : une commande Tauri `()` résout `null`.)
  */
 export async function connectFlow({ session, invoke, askPassword, confirmHostKey, cols, rows }) {
   let password = null;
@@ -104,7 +106,7 @@ export async function connectFlow({ session, invoke, askPassword, confirmHostKey
   let hostKeyConfirmed = false;
   for (let step = 0; step < 6; step++) {
     try {
-      return await invoke('ssh_connect', {
+      await invoke('ssh_connect', {
         sessionId: session.id,
         acceptHostKey,
         password,
@@ -112,18 +114,19 @@ export async function connectFlow({ session, invoke, askPassword, confirmHostKey
         cols,
         rows,
       });
+      return true;
     } catch (err) {
       if (err?.code === 'password_required' && !passwordAsked) {
         passwordAsked = true;
         const answer = await askPassword(session);
-        if (!answer) return null;
+        if (!answer) return false;
         password = answer.password;
         remember = answer.remember;
         continue;
       }
       if (err?.code === 'host_key_unknown' && !hostKeyConfirmed) {
         const ok = await confirmHostKey(err.detail);
-        if (!ok) return null;
+        if (!ok) return false;
         hostKeyConfirmed = true;
         acceptHostKey = true;
         continue;
