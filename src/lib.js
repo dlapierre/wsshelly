@@ -23,8 +23,40 @@ export function errorMessage(err) {
     case 'ssh': return `Connexion SSH impossible : ${detail}`;
     case 'store':
     case 'crypto': return `Erreur interne : ${detail}`;
+    case 'capture': return `Enregistrement de la capture impossible : ${detail}`;
     default: return 'Une erreur est survenue';
   }
+}
+
+/**
+ * Convertit une couleur de cellule xterm.js (défaut, palette 16/256 couleurs, RGB)
+ * en couleur CSS. `theme` suit les clés du thème xterm (red, brightGreen, …).
+ */
+export function colorToCss({ isDefault = false, isRgb = false, value = 0 }, theme, fallback) {
+  if (isDefault) return fallback;
+  if (isRgb) return `#${(value & 0xffffff).toString(16).padStart(6, '0')}`;
+  if (value < 16) {
+    const names = [
+      'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+      'brightBlack', 'brightRed', 'brightGreen', 'brightYellow',
+      'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
+    ];
+    return theme[names[value]] ?? fallback;
+  }
+  if (value < 232) {
+    const index = value - 16;
+    const levels = [0, 95, 135, 175, 215, 255];
+    const r = levels[Math.floor(index / 36)];
+    const g = levels[Math.floor((index % 36) / 6)];
+    const b = levels[index % 6];
+    return `#${[r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('')}`;
+  }
+  if (value < 256) {
+    const grey = 8 + (value - 232) * 10;
+    const hex = grey.toString(16).padStart(2, '0');
+    return `#${hex}${hex}${hex}`;
+  }
+  return fallback;
 }
 
 const collator = new Intl.Collator('fr', { sensitivity: 'base' });

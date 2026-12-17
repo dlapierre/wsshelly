@@ -422,19 +422,32 @@ button.tag-chip:hover { color: var(--text); border-color: var(--border-strong); 
 
 /* ---------- Onglets et terminal ---------- */
 
+.tab-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 42px;
+  padding: 0 8px 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
 .tab-bar {
   display: flex;
   align-items: flex-end;
   gap: 2px;
+  flex: 1;
+  min-width: 0;
   height: 42px;
-  padding: 0 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  flex: none;
+  padding: 0;
+  background: transparent;
   overflow-x: auto;
   overflow-y: hidden;
 }
 .tab-bar::-webkit-scrollbar { height: 0; }
+
+.tabbar-action { flex: none; }
 
 .tab {
   position: relative;

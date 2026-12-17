@@ -4,6 +4,7 @@ pub mod secrets;
 pub mod ssh;
 pub mod store;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -217,6 +218,67 @@ fn duplicate_command(state: State<AppState>, id: i64) -> Result<library::Command
     library::duplicate_command(&lock_db(&state), id)
 }
 
+const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn decode_png_capture(data: &str) -> Result<Vec<u8>, AppError> {
+    let bytes = BASE64
+        .decode(data.as_bytes())
+        .map_err(|_| AppError::Validation("capture invalide : base64 attendu".into()))?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(AppError::Validation("capture invalide : PNG attendu".into()));
+    }
+    Ok(bytes)
+}
+
+/// Dossier par défaut des captures : `%USERPROFILE%\Pictures\WSShelly`
+/// (repli : `%APPDATA%\WSShelly\captures`, puis dossier temporaire).
+fn capture_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Pictures").join("WSShelly");
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("WSShelly").join("captures");
+    }
+    std::env::temp_dir().join("WSShelly").join("captures")
+}
+
+/// Nom de fichier sûr dérivé de l'horodatage UTC : `console-AAAAMMJJ-HHMMSS`.
+fn capture_stem_from(utc: &str) -> String {
+    let digits: String = utc.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 14 {
+        format!("console-{}-{}", &digits[..8], &digits[8..14])
+    } else {
+        "console".to_string()
+    }
+}
+
+fn capture_stem() -> String {
+    capture_stem_from(&store::now_utc())
+}
+
+fn save_capture_to(dir: &Path, bytes: &[u8], stem: &str) -> Result<PathBuf, AppError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| AppError::Capture(format!("création du dossier {} : {e}", dir.display())))?;
+    let mut path = dir.join(format!("{stem}.png"));
+    let mut suffix = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{suffix}.png"));
+        suffix += 1;
+    }
+    std::fs::write(&path, bytes)
+        .map_err(|e| AppError::Capture(format!("écriture de {} : {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Enregistre une capture PNG (base64) de la console dans le dossier par défaut
+/// et renvoie le chemin complet du fichier créé.
+#[tauri::command]
+fn save_console_capture(data: String) -> Result<String, AppError> {
+    let bytes = decode_png_capture(&data)?;
+    let path = save_capture_to(&capture_dir(), &bytes, &capture_stem())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 fn set_favorite(state: State<AppState>, id: i64, favorite: bool) -> Result<(), AppError> {
     library::set_favorite(&lock_db(&state), id, favorite)
@@ -274,7 +336,8 @@ pub fn run() {
             save_command,
             delete_command,
             duplicate_command,
-            set_favorite
+            set_favorite,
+            save_console_capture
         ])
         .run(tauri::generate_context!())
         .expect("erreur au lancement de WSShelly");
@@ -307,6 +370,32 @@ mod tests {
         assert_eq!(choose_password(z(""), z("stocke")).unwrap().as_str(), "stocke");
         assert!(matches!(choose_password(None, None), Err(AppError::PasswordRequired)));
         assert!(matches!(choose_password(z(""), None), Err(AppError::PasswordRequired)));
+    }
+
+    #[test]
+    fn save_capture_writes_png_and_avoids_collision() {
+        let dir = std::env::temp_dir().join(format!("wsshelly-capture-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let first = save_capture_to(&dir, &png, "console-20261217-114721").unwrap();
+        assert_eq!(first, dir.join("console-20261217-114721.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), png);
+        let second = save_capture_to(&dir, &png, "console-20261217-114721").unwrap();
+        assert_eq!(second, dir.join("console-20261217-114721-2.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_png_capture_rejects_invalid_payloads() {
+        assert!(matches!(decode_png_capture("pas-du-base64!"), Err(AppError::Validation(_))));
+        assert!(matches!(decode_png_capture(&BASE64.encode(b"pas un png")), Err(AppError::Validation(_))));
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1];
+        assert_eq!(decode_png_capture(&BASE64.encode(png)).unwrap(), png);
+    }
+
+    #[test]
+    fn capture_stem_is_a_safe_timestamped_name() {
+        assert_eq!(capture_stem_from("2026-12-17T11:47:21Z"), "console-20261217-114721");
     }
 
     #[tokio::test]

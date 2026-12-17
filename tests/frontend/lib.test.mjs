@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { escapeHtml, errorMessage, buildFolderTree, folderOptions, parseTags, decodeBase64ToBytes, encodeBase64, connectFlow, visibleFolderIds, buildLibraryView } from '../../src/lib.js';
+import { escapeHtml, errorMessage, buildFolderTree, folderOptions, parseTags, decodeBase64ToBytes, encodeBase64, connectFlow, visibleFolderIds, buildLibraryView, colorToCss } from '../../src/lib.js';
 
 test('escapeHtml neutralizes markup', () => {
   assert.equal(escapeHtml(`<img src=x onerror="alert('x')"> & 'q'`), '&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt; &amp; &#39;q&#39;');
@@ -11,7 +11,19 @@ test('errorMessage maps codes to french messages', () => {
   assert.equal(errorMessage({ code: 'host_key_mismatch', detail: { expected: 'SHA256:a', got: 'SHA256:b' } }), 'Clé d\'hôte modifiée : attendue SHA256:a, reçue SHA256:b');
   assert.equal(errorMessage({ code: 'validation', detail: 'Le titre est requis' }), 'Le titre est requis');
   assert.equal(errorMessage({ code: 'not_connected' }), 'Session non connectée');
+  assert.equal(errorMessage({ code: 'capture', detail: 'disque plein' }), 'Enregistrement de la capture impossible : disque plein');
   assert.equal(errorMessage({ code: 'inconnu' }), 'Une erreur est survenue');
+});
+
+test('colorToCss maps xterm default, palette 16/256 and RGB colors', () => {
+  const theme = { foreground: '#E8EAED', background: '#0E1013', red: '#F87171', brightGreen: '#86EFC4' };
+  assert.equal(colorToCss({ isDefault: true, isRgb: false, value: 0 }, theme, '#fallback'), '#fallback');
+  assert.equal(colorToCss({ isDefault: false, isRgb: false, value: 1 }, theme, '#fallback'), '#F87171');
+  assert.equal(colorToCss({ isDefault: false, isRgb: false, value: 10 }, theme, '#fallback'), '#86EFC4');
+  assert.equal(colorToCss({ isDefault: false, isRgb: false, value: 196 }, theme, '#fallback'), '#ff0000');
+  assert.equal(colorToCss({ isDefault: false, isRgb: false, value: 232 }, theme, '#fallback'), '#080808');
+  assert.equal(colorToCss({ isDefault: false, isRgb: false, value: 15 }, theme, '#fallback'), '#fallback');
+  assert.equal(colorToCss({ isDefault: false, isRgb: true, value: 0x1a2b3c }, theme, '#fallback'), '#1a2b3c');
 });
 
 test('buildFolderTree nests and sorts folders, orphans at root', () => {

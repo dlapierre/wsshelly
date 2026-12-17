@@ -52,6 +52,14 @@ test("exécution directe désactivée par défaut, menu d'options et glisser-dé
   assert.match(appJs, /runCommandById\(commandId, event\.ctrlKey \|\| event\.metaKey\)/);
 });
 
+test('capture de la console : bouton câblé et enregistrement via commande Tauri', () => {
+  assert.match(appJs, /el\('btn-capture-console'\)\.addEventListener\('click', \(\) => captureActiveConsole\(\)\)/);
+  assert.match(appJs, /function renderTerminalCapture\(/);
+  assert.match(appJs, /invoke\('save_console_capture', \{ data:/);
+  const html = readFileSync(path.join(root, 'src/index.html'), 'utf8');
+  assert.match(html, /id="btn-capture-console"/);
+});
+
 test('connectSession transmet la taille réelle du terminal et resynchronise après connexion', () => {
   const start = appJs.indexOf('async function connectSession');
   const end = appJs.indexOf('function renderTabs', start);

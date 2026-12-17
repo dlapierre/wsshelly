@@ -55,6 +55,12 @@ ressource distante.
   - menu `⋯` de l'en-tête « Commandes » : case **« Exécution directe au clic »** pour
     inverser (clic = exécuter, Ctrl+clic = insérer). Préférence mémorisée, désactivée
     par défaut.
+- **Capture de la console** : le bouton appareil photo de la barre d'onglets enregistre
+  la console active en image **PNG** dans le dossier par défaut
+  `%USERPROFILE%\Pictures\WSShelly\` (`console-AAAAMMJJ-HHMMSS.png`, créé
+  automatiquement, suffixe `-2`, `-3`… en cas de doublon). L'image reprend les 200
+  dernières lignes, les couleurs, la largeur réelle du terminal et un bandeau avec le
+  nom de la console et la date ; le chemin du fichier s'affiche dans une notification.
 - Interface entièrement en français, thème sombre sobre.
 
 ## Sécurité
@@ -174,8 +180,8 @@ Développement : `npx tauri dev`.
 ## Tests
 
 ```powershell
-cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback (33 tests)
-cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (26 tests, node --test)
+cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback, captures (36 tests)
+cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (28 tests, node --test)
 ```
 
 - Les tests SSH démarrent un vrai serveur russh en boucle locale (authentification par
@@ -215,6 +221,9 @@ cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, c�
      Dupliquer, Déplacer vers…, Supprimer.
 5. Recherchez avec `Ctrl+F` ; filtrez par tag ou favoris ; « Effacer les filtres »
    remet tout à zéro. `Échap` ferme un éditeur ou un menu.
+6. **Capturer la console** : cliquez sur l'icône appareil photo à droite de la barre
+   d'onglets. L'image PNG de la console active est enregistrée dans
+   `%USERPROFILE%\Pictures\WSShelly\` et son chemin s'affiche dans une notification.
 
 ### Raccourcis clavier
 
@@ -231,7 +240,9 @@ cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, c�
 
 - Base : `%APPDATA%\WSShelly\wsshelly.db` (sessions, mots de passe chiffrés, clés
   d'hôte connues, dossiers, commandes, tags).
-- Supprimer ce fichier réinitialise l'application.
+- Captures de console : `%USERPROFILE%\Pictures\WSShelly\console-AAAAMMJJ-HHMMSS.png`.
+- Supprimer la base réinitialise l'application ; les captures sont de simples fichiers
+  PNG indépendants.
 
 ## Développement
 
@@ -268,9 +279,10 @@ WSShelly/
 - Le **backend Rust** détient toutes les données et tous les secrets. Les commandes
   Tauri exposées à l'interface sont : sessions (`list_sessions`, `save_session`,
   `duplicate_session`, `delete_session`, `forget_host_key`), SSH (`ssh_connect`,
-  `ssh_disconnect`, `ssh_send`, `ssh_resize`, `ssh_run`) et bibliothèque
+  `ssh_disconnect`, `ssh_send`, `ssh_resize`, `ssh_run`), bibliothèque
   (`list_library`, `save_folder`, `delete_folder`, `save_command`, `delete_command`,
-  `duplicate_command`, `set_favorite`).
+  `duplicate_command`, `set_favorite`) et capture (`save_console_capture`, qui valide
+  l'en-tête PNG et écrit le fichier dans `Images\WSShelly`).
 - Le **terminal** circule en binaire : russh → `Vec<u8>` → base64 → événement
   `ssh://data` → `Uint8Array` → xterm.js. La saisie suit le chemin inverse
   (`ssh_send`). La fermeture est signalée par `ssh://closed`.

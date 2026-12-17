@@ -7,6 +7,7 @@ import {
   connectFlow,
   visibleFolderIds,
   buildLibraryView,
+  colorToCss,
 } from './lib.js';
 
 const { invoke } = window.__TAURI__.core;
@@ -27,6 +28,7 @@ const ICONS = {
   layers: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>`,
   copy: `<svg ${SVG_ATTRS}><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`,
   terminal: `<svg ${SVG_ATTRS}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>`,
+  camera: `<svg ${SVG_ATTRS}><path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.2"/></svg>`,
 };
 
 const TERMINAL_THEME = {
@@ -839,6 +841,108 @@ async function bindSshEvents() {
   });
 }
 
+// ---------- Capture de la console ----------
+
+const CAPTURE_MAX_LINES = 200;
+
+function cellColor(cell, which, fallback) {
+  const isDefault = which === 'fg' ? cell.isFgDefault() : cell.isBgDefault();
+  if (isDefault) return fallback;
+  const isRgb = which === 'fg' ? cell.isFgRGB() : cell.isBgRGB();
+  const value = which === 'fg' ? cell.getFgColor() : cell.getBgColor();
+  return colorToCss({ isDefault, isRgb, value }, TERMINAL_THEME, fallback);
+}
+
+/**
+ * Rend le contenu de la console (dernières lignes, couleurs, largeur réelle)
+ * dans un canvas et renvoie une data URL PNG.
+ */
+function renderTerminalCapture(term, title) {
+  const buffer = term.buffer.active;
+  const cols = term.cols;
+  const lastLine = Math.min(buffer.length - 1, buffer.baseY + buffer.cursorY);
+  const firstLine = Math.max(0, lastLine - CAPTURE_MAX_LINES + 1);
+  const lineCount = Math.max(1, lastLine - firstLine + 1);
+
+  const fontSize = 13;
+  const lineHeight = 18;
+  const padding = 16;
+  const headerHeight = 34;
+  const fontFamily = '"Cascadia Mono", "Cascadia Code", Consolas, monospace';
+  const font = `${fontSize}px ${fontFamily}`;
+  const boldFont = `600 ${fontSize}px ${fontFamily}`;
+
+  const canvas = document.createElement('canvas');
+  const probe = canvas.getContext('2d');
+  probe.font = font;
+  const cellWidth = Math.max(6, Math.ceil(probe.measureText('M').width * 100) / 100);
+  canvas.width = Math.ceil(cols * cellWidth + padding * 2);
+  canvas.height = headerHeight + padding + lineCount * lineHeight + padding;
+
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = TERMINAL_THEME.background;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Bandeau : nom de la console + date de capture.
+  ctx.fillStyle = '#15181D';
+  ctx.fillRect(0, 0, canvas.width, headerHeight);
+  ctx.fillStyle = '#8B929E';
+  ctx.font = '12px "Segoe UI", sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`${title} — ${new Date().toLocaleString('fr-FR')}`, padding, headerHeight / 2 + 1);
+  ctx.textBaseline = 'alphabetic';
+
+  let currentFont = font;
+  ctx.font = currentFont;
+  for (let row = 0; row < lineCount; row += 1) {
+    const line = buffer.getLine(firstLine + row);
+    if (!line) continue;
+    const y = headerHeight + padding + row * lineHeight;
+    for (let x = 0; x < cols; x += 1) {
+      const cell = line.getCell(x);
+      if (!cell) continue;
+      const width = cell.getWidth();
+      if (width === 0) continue; // cellule de continuation d'un caractère large
+      const inverse = cell.isInverse();
+      let fg = cellColor(cell, 'fg', TERMINAL_THEME.foreground);
+      let bg = cellColor(cell, 'bg', TERMINAL_THEME.background);
+      if (inverse) [fg, bg] = [bg, fg];
+      const px = padding + x * cellWidth;
+      if (bg !== TERMINAL_THEME.background) {
+        ctx.fillStyle = bg;
+        ctx.fillRect(px, y, cellWidth * Math.max(1, width), lineHeight);
+      }
+      const chars = cell.getChars();
+      if (chars && !cell.isInvisible()) {
+        const wantedFont = cell.isBold() ? boldFont : font;
+        if (wantedFont !== currentFont) {
+          ctx.font = wantedFont;
+          currentFont = wantedFont;
+        }
+        ctx.fillStyle = fg;
+        ctx.fillText(chars, px, y + lineHeight - 5);
+      }
+    }
+  }
+  return canvas.toDataURL('image/png');
+}
+
+async function captureActiveConsole() {
+  const tab = state.activeId !== null ? state.tabs.get(state.activeId) : null;
+  if (!tab) {
+    toast('Aucune console active à capturer.', 'warning');
+    return;
+  }
+  try {
+    const dataUrl = renderTerminalCapture(tab.term, tabLabel(tab));
+    const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    const savedPath = await invoke('save_console_capture', { data: base64 });
+    toast(`Capture enregistrée : ${savedPath}`, 'success', 6000);
+  } catch (err) {
+    toast(errorMessage(err), 'error', 6000);
+  }
+}
+
 // ---------- Bibliothèque ----------
 
 let searchTimer = null;
@@ -1451,6 +1555,7 @@ function bindGlobalUi() {
   el('welcome-new-session').addEventListener('click', () => openSessionModal());
   el('btn-new-command').addEventListener('click', () => openCommandModal());
   el('btn-new-folder').addEventListener('click', () => openFolderModal());
+  el('btn-capture-console').addEventListener('click', () => captureActiveConsole());
   el('btn-library-menu').addEventListener('click', (event) => {
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();

@@ -27,6 +27,8 @@ pub enum AppError {
     Store(String),
     #[error("erreur de chiffrement : {0}")]
     Crypto(String),
+    #[error("enregistrement de la capture impossible : {0}")]
+    Capture(String),
 }
 
 impl From<rusqlite::Error> for AppError {

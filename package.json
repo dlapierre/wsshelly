@@ -1,12 +1,12 @@
 {
   "name": "wsshelly",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "test": "node --test tests/frontend/"
+    "test": "node --test \"tests/frontend/*.test.mjs\""
   },
   "devDependencies": { "@tauri-apps/cli": "^2.13.1" }
 }
