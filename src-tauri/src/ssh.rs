@@ -526,4 +526,55 @@ mod tests {
         expected.extend_from_slice(b"\r\n$ ");
         assert_eq!(out, expected);
     }
+
+    #[tokio::test]
+    async fn run_text_inserts_without_executing_then_executes() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let (res, mut rx) = connect_test(addr, "s3cret", None, true).await;
+        let (conn, _) = res.unwrap();
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"$ ");
+        run_text(&conn, "echo hi", false).unwrap();
+        assert!(next_data(&mut rx, Duration::from_millis(250)).await.is_none(), "l'insertion ne doit rien exécuter");
+        conn.send_input(b"\r".to_vec()).unwrap();
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"ran:echo hi\r\n$ ");
+        run_text(&conn, "uptime", true).unwrap();
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"ran:uptime\r\n$ ");
+        assert!(matches!(run_text(&conn, "ls\nwhoami", true), Err(AppError::Validation(m)) if m == "La commande doit tenir sur une seule ligne"));
+    }
+
+    #[tokio::test]
+    async fn manager_disconnect_then_run_fails_not_connected() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let (res, mut rx) = connect_test(addr, "s3cret", None, true).await;
+        let (conn, _) = res.unwrap();
+        let id = conn.session_id();
+        let manager = SshManager::new();
+        manager.insert(conn);
+        assert!(manager.is_connected(id));
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"$ ");
+        manager.run_text(id, "id", false).unwrap();
+        assert!(next_data(&mut rx, Duration::from_millis(250)).await.is_none());
+        manager.disconnect(id).unwrap();
+        assert!(next_closed(&mut rx, Duration::from_secs(2)).await.is_some());
+        assert!(!manager.is_connected(id));
+        assert!(matches!(manager.run_text(id, "id", true), Err(AppError::NotConnected)));
+        assert!(matches!(manager.send_input(id, b"x".to_vec()), Err(AppError::NotConnected)));
+        assert!(matches!(manager.resize(id, 80, 24), Err(AppError::NotConnected)));
+        assert!(matches!(manager.disconnect(id), Err(AppError::NotConnected)));
+    }
+
+    #[tokio::test]
+    async fn manager_routes_resize_and_rejects_unknown_session() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let (res, mut rx) = connect_test(addr, "s3cret", None, true).await;
+        let (conn, _) = res.unwrap();
+        let id = conn.session_id();
+        let manager = SshManager::new();
+        manager.insert(conn);
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"$ ");
+        manager.resize(id, 120, 40).unwrap();
+        manager.send_input(id, b"echo ok\r".to_vec()).unwrap();
+        assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"ran:echo ok\r\n$ ");
+        assert!(matches!(manager.run_text(999, "ls", true), Err(AppError::NotConnected)));
+    }
 }
