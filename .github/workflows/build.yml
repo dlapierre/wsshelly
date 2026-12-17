@@ -1,0 +1,54 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Installer les dépendances npm
+        run: npm ci
+
+      - name: Tests Rust (backend)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Tests frontend
+        run: npm test
+
+      - name: Build Tauri (release, MSVC)
+        run: npx tauri build
+
+      - name: Publier l'artefact non signé
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsshelly-windows-x64-unsigned
+          path: src-tauri/target/release/wsshelly.exe
+          if-no-files-found: error
+
+      # La signature SignPath (gratuite pour l'open source, sur acceptation de la
+      # candidature SignPath Foundation) s'ajoute ici une fois le projet accepté :
+      # voir docs/SIGNPATH.md, section « Activer la signature ».

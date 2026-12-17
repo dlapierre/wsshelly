@@ -1,9 +1,10 @@
 # WSShelly
 
 Application de bureau Windows pour administrer des VM Linux en SSH : sessions
-enregistrées (hôte/IP, port, utilisateur, mot de passe chiffré), terminal interactif
-multi-onglets, et bibliothèque de commandes prêtes à l'emploi rangées en dossiers,
-tags et favoris, exécutables d'un clic.
+enregistrées (hôte/IP, port, utilisateur, mot de passe chiffré), terminaux interactifs
+multi-onglets (plusieurs consoles possibles sur un même hôte), et bibliothèque de
+commandes prêtes à l'emploi rangées en dossiers dépliables, tags et favoris, à insérer
+ou exécuter dans la console active.
 
 Rust + Tauri v2 · WebView2 · xterm.js embarqué · SQLite · chiffrement DPAPI · aucune
 ressource distante.
@@ -13,6 +14,7 @@ ressource distante.
 - [Fonctionnalités](#fonctionnalités)
 - [Sécurité](#sécurité)
 - [Téléchargement (release GitHub)](#téléchargement-release-github)
+- [Signature du code (SignPath Foundation)](#signature-du-code-signpath-foundation)
 - [Prérequis de build](#prérequis-de-build)
 - [Build et lancement](#build-et-lancement)
 - [Tests](#tests)
@@ -22,25 +24,37 @@ ressource distante.
 - [Dépannage](#dépannage)
 - [Limites connues](#limites-connues)
 - [Documentation](#documentation)
+- [Licence](#licence)
 
 ## Fonctionnalités
 
 - **Sessions** : créer, modifier, dupliquer, supprimer une session (nom, hôte, port 22
-  par défaut, utilisateur, mot de passe, note). Plusieurs sessions ouvertes en parallèle
-  dans des onglets.
+  par défaut, utilisateur, mot de passe, note).
+- **Consoles multiples** : plusieurs sessions ouvertes en parallèle dans des onglets,
+  et **plusieurs consoles sur un même hôte** (bouton « Nouvelle console » sur la ligne
+  de la session ; les onglets d'une même session sont numérotés `nom (1)`, `nom (2)`…).
+  Chaque console a sa propre session SSH, son PTY et sa taille. Cliquer sur une session
+  active sa console existante (ou en ouvre une première).
 - **Terminal** : vrai terminal interactif (xterm.js) — couleurs, `sudo`, `vim`,
   redimensionnement automatique.
 - **Bibliothèque de commandes** :
   - commandes sur **une seule ligne** (les retours à la ligne sont refusés ;
     enchaînez avec `;` ou `&&`), avec titre, description, dossier, tags et favori ;
-  - **dossiers** en arborescence libre (plusieurs niveaux), **tags** transversaux,
-    **favoris**, **recherche instantanée** (titre, contenu, description, tag, dossier) ;
-  - filtre par dossier (sous-dossiers inclus), par tag et par favoris, combinables
-    avec la recherche.
-- **Exécution** : dans le terminal de la session active,
-  - **clic** sur une commande → envoi + Entrée (exécution) ;
-  - **Ctrl+clic** (ou bouton « Insérer ») → insertion sans exécution, à relire avant
-    de valider avec Entrée.
+  - **dossiers dépliables** : les commandes sont regroupées sous leur dossier. Un clic
+    sur un dossier le déplie (ses commandes et sous-dossiers apparaissent) ; re-cliquer
+    le replie et masque ses commandes. « Tous les dossiers » déplie/replie toute la
+    bibliothèque ; les commandes sans dossier sont à la racine ;
+  - **tags** transversaux, **favoris**, **recherche instantanée** (titre, contenu,
+    description, tag, dossier) ; sous filtre (recherche, tag, favoris), seuls les
+    dossiers contenant des résultats sont affichés et dépliés automatiquement.
+- **Insertion, exécution, glisser-déposer** (dans la console active) :
+  - **par défaut, clic = insérer** la commande sans l'exécuter (à relire puis valider
+    avec Entrée) ; **Ctrl+clic = exécuter** ;
+  - **glisser-déposer** une commande de la bibliothèque vers le terminal : déposer
+    l'insère sans l'exécuter ; **Ctrl+déposer** l'exécute ;
+  - menu `⋯` de l'en-tête « Commandes » : case **« Exécution directe au clic »** pour
+    inverser (clic = exécuter, Ctrl+clic = insérer). Préférence mémorisée, désactivée
+    par défaut.
 - Interface entièrement en français, thème sombre sobre.
 
 ## Sécurité
@@ -99,9 +113,10 @@ Pour lancer l'application :
   `Unblock-File .\wsshelly.exe` (SmartScreen ne redemande plus pour ce fichier).
 
 Pour supprimer l'avertissement à la source pour tous les utilisateurs, il faut signer
-l'exécutable avec un certificat de signature de code reconnu (certificat OV/EV ou
-service de signature de code dans le cloud, par exemple Azure Trusted Signing), puis
-publier l'exécutable signé.
+l'exécutable avec un certificat de signature de code reconnu. Le dépôt est préparé pour
+une candidature gratuite **SignPath Foundation** (projet open source) : voir
+[Signature du code](#signature-du-code-signpath-foundation) et
+[`docs/SIGNPATH.md`](docs/SIGNPATH.md).
 
 ### Si vous compilez vous-même avec MinGW (repli sans Visual Studio)
 
@@ -111,6 +126,25 @@ dynamiquement : il faut copier `WebView2Loader.dll` (produit dans
 Windows affiche « Impossible d'exécuter le code, car WebView2Loader.dll est
 introuvable ». Les versions officielles publiées ici sont compilées avec MSVC et
 n'ont pas ce problème.
+
+## Signature du code (SignPath Foundation)
+
+**État : exécutables non signés.** L'avertissement SmartScreen persiste donc au premier
+téléchargement (voir le contournement ci-dessus).
+
+Le dépôt est prêt pour une candidature [SignPath Foundation](https://signpath.org/foundation),
+qui signe gratuitement les exécutables des projets open source acceptés :
+
+- licence open source **MIT** ([`LICENSE`](LICENSE)) ;
+- build reproductible en CI : [`.github/workflows/build.yml`](.github/workflows/build.yml)
+  (tests Rust + frontend, build MSVC, artefact `wsshelly.exe` non signé) ;
+- guide de candidature, de configuration et extrait de workflow de signature :
+  [`docs/SIGNPATH.md`](docs/SIGNPATH.md).
+
+La candidature est à déposer par le mainteneur du dépôt (compte SignPath + application
+GitHub SignPath installée sur `dlapierre/wsshelly`). Une fois le projet accepté et la
+signature activée dans le workflow, les releases publiées depuis la CI ne déclencheront
+plus SmartScreen.
 
 ## Prérequis de build
 
@@ -140,18 +174,21 @@ Développement : `npx tauri dev`.
 ## Tests
 
 ```powershell
-cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback (31 tests)
-cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (15 tests, node --test)
+cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback (33 tests)
+cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (26 tests, node --test)
 ```
 
 - Les tests SSH démarrent un vrai serveur russh en boucle locale (authentification par
   mot de passe, clé d'hôte générée) : clé inconnue, acceptation, clé connue, clé
   modifiée, mauvais mot de passe, flux d'octets bruts, insertion/exécution, déconnexion,
-  génération de connexion face à un `Closed` retardé.
+  génération de connexion face à un `Closed` retardé, deux consoles indépendantes sur
+  une même session.
 - Côté frontend, `tests/frontend/contract.test.mjs` vérifie statiquement que chaque
-  `invoke('…', args)` fournit exactement les arguments requis par sa commande Tauri, et
+  `invoke('…', args)` fournit exactement les arguments requis par sa commande Tauri,
   `tests/frontend/app-wiring.test.mjs` garde les points sensibles de `src/app.js`
-  (taille du PTY, gardes clavier, duplication de session).
+  (taille du PTY, gardes clavier, duplication de session, consoles multiples, dossiers
+  dépliables, exécution directe et glisser-déposer) et `lib.test.mjs` couvre la vue de
+  la bibliothèque (`buildLibraryView`) et le flux de connexion (`connectFlow`).
 
 ## Utilisation
 
@@ -160,14 +197,24 @@ cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, c�
 2. Cliquez la session dans la liste : la connexion s'ouvre dans un onglet. Sans mot
    de passe enregistré, il est demandé (case « Enregistrer le mot de passe » cochée
    par défaut). À la première connexion, vérifiez l'empreinte de la clé d'hôte.
+   Pour ouvrir une **deuxième console sur le même hôte**, cliquez sur l'icône terminal
+   de la ligne de session (« Nouvelle console sur cet hôte ») ; chaque onglet est
+   indépendant (`nom (1)`, `nom (2)`…).
 3. **Commandes** : créez des dossiers (`+` dossier) et des commandes (`+` commande,
    `Ctrl+Maj+N`). Rangez-les dans un dossier, donnez-leur des tags
-   (`réseau, docker`), marquez les plus utiles en favoris (★).
-4. Cliquez une commande : elle s'exécute dans la session active. `Ctrl+clic` l'insère
-   seulement dans le terminal. Clic droit (ou bouton `⋯`) : Exécuter, Insérer,
-   Modifier, Dupliquer, Déplacer vers…, Supprimer.
-5. Recherchez avec `Ctrl+F` ; filtrez par dossier, tag ou favoris ; « Effacer les
-   filtres » remet tout à zéro. `Échap` ferme un éditeur ou un menu.
+   (`réseau, docker`), marquez les plus utiles en favoris (★). Cliquez un dossier pour
+   le déplier et voir ses commandes ; re-cliquez-le pour le replier.
+4. **Utiliser une commande** dans la console active :
+   - **clic** : insère la commande dans le terminal sans l'exécuter (validez avec
+     Entrée après relecture) ; **Ctrl+clic** : l'exécute directement ;
+   - **glisser-déposer** la commande sur le terminal : l'insère ; **Ctrl+déposer** :
+     l'exécute ;
+   - menu `⋯` de l'en-tête « Commandes » → **« Exécution directe au clic »** pour
+     inverser clic et Ctrl+clic (clic = exécuter) ; la préférence est mémorisée ;
+   - clic droit (ou bouton `⋯` d'une commande) : Exécuter, Insérer, Modifier,
+     Dupliquer, Déplacer vers…, Supprimer.
+5. Recherchez avec `Ctrl+F` ; filtrez par tag ou favoris ; « Effacer les filtres »
+   remet tout à zéro. `Échap` ferme un éditeur ou un menu.
 
 ### Raccourcis clavier
 
@@ -177,7 +224,8 @@ cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, c�
 | `Ctrl+Maj+N` | Nouvelle commande |
 | `Ctrl+Maj+S` | Nouvelle session |
 | `Échap` | Fermer le menu contextuel puis la modale du dessus |
-| `Entrée` | Valider un formulaire / exécuter la commande ciblée au clavier |
+| `Entrée` | Valider un formulaire / insérer (ou exécuter en mode « Exécution directe ») la commande ciblée au clavier |
+| `Ctrl+clic` / `Ctrl+déposer` | Inverser l'action par défaut (exécuter au lieu d'insérer, et inversement en mode « Exécution directe ») |
 
 ## Données
 
@@ -208,7 +256,11 @@ WSShelly/
 │  ├─ capabilities/default.json  permissions Tauri minimales (core:default)
 │  └─ tauri.conf.json            fenêtre, CSP, configuration
 ├─ tests/frontend/               tests node:test (helpers, contrat, câblage)
-└─ docs/superpowers/             conception et plan d'implémentation
+├─ .github/workflows/build.yml   CI : tests + build MSVC + artefact (base SignPath)
+├─ LICENSE                       licence MIT
+└─ docs/
+   ├─ SIGNPATH.md                candidature et signature SignPath Foundation
+   └─ superpowers/               conception, évolutions et plan d'implémentation
 ```
 
 ### Architecture
@@ -222,9 +274,16 @@ WSShelly/
 - Le **terminal** circule en binaire : russh → `Vec<u8>` → base64 → événement
   `ssh://data` → `Uint8Array` → xterm.js. La saisie suit le chemin inverse
   (`ssh_send`). La fermeture est signalée par `ssh://closed`.
-- Chaque connexion SSH porte une **génération** : les événements d'une connexion
-  remplacée (même identifiant de session) sont ignorés par le pont, ce qui évite
-  qu'un `Closed` retardé ne coupe la nouvelle connexion.
+- Chaque **console** est identifiée par un `connectionId` (généré par le frontend) :
+  le gestionnaire SSH, les commandes Tauri (`ssh_connect(connectionId, sessionId, …)`,
+  `ssh_send`, `ssh_resize`, `ssh_run`, `ssh_disconnect`) et les événements
+  (`{ connectionId, data | reason }`) sont indexés par connexion, ce qui permet
+  plusieurs consoles simultanées sur une même session. Chaque connexion porte en plus
+  une **génération** : les événements d'une connexion remplacée (même `connectionId`)
+  sont ignorés par le pont, ce qui évite qu'un `Closed` retardé ne coupe la nouvelle.
+- La **bibliothèque** est filtrée côté backend (recherche, tag, favoris) puis mise en
+  forme côté frontend par `buildLibraryView` (arbre dépliable : racine, dossiers,
+  commandes regroupées sous leur dossier, profondeur et état déplié).
 - Le **contrat JSON** entre Rust et JS est en `camelCase` partout.
 - La bibliothèque SQLite (`sessions`, `folders`, `commands`, `tags`, `command_tags`,
   `known_hosts`) est créée au démarrage dans `%APPDATA%\WSShelly\wsshelly.db`.
@@ -292,14 +351,23 @@ décisions) sont dans [`docs/superpowers/`](docs/superpowers/).
 - Les certificats de clé d'hôte ne sont pas pris en charge (clés publiques seules).
 - Le repli clavier-interactif est implémenté mais n'a pas été testé contre un serveur
   réel (couvert indirectement par le flux mot de passe).
-- Améliorations mineures différées après revue : voir les points listés dans le
-  compte rendu de revue (déchiffrement superflu dans deux cas, fermeture du menu
-  contextuel à la molette, minuterie de recherche, tri des commandes avec le collateur
-  français, raccourcis globaux pendant une modale).
+- Améliorations mineures différées après revue : déchiffrement superflu du mot de passe
+  stocké dans deux cas (`forget_host_key`, connexion avec mot de passe saisi), fermeture
+  du menu contextuel à la molette, onglet qui peut rester « connexion… » si le serveur
+  ferme pendant la connexion, tri des commandes en ordre Unicode plutôt que collateur
+  français, raccourcis globaux actifs quand une modale est ouverte, placeholder
+  « Inchangé » affiché même sans mot de passe enregistré.
 
 ## Documentation
 
 - [Conception](docs/superpowers/specs/2026-12-17-wsshelly-design.md) : intention,
   objectifs, sécurité, modèle de données, interface, direction visuelle.
+- [Évolutions](docs/superpowers/specs/2026-12-17-wsshelly-evolutions-design.md) :
+  consoles multiples, dossiers dépliables, préparation SignPath.
 - [Plan d'implémentation](docs/superpowers/plans/2026-12-17-wsshelly.md) : tâches,
   interfaces exactes, tests et critères de vérification.
+- [Signature du code](docs/SIGNPATH.md) : candidature SignPath Foundation.
+
+## Licence
+
+[MIT](LICENSE) © 2026 David Lapierre.

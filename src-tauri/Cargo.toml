@@ -1,7 +1,8 @@
 [package]
 name = "wsshelly"
-version = "0.1.2"
+version = "0.2.0"
 description = "Administration de VM Linux en SSH"
+license = "MIT"
 edition = "2021"
 
 [lib]

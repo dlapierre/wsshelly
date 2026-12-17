@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use zeroize::Zeroizing;
 
 use error::AppError;
-use ssh::{SessionId, SshEvent, SshManager};
+use ssh::{ConnectionId, SessionId, SshEvent, SshManager};
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
@@ -25,14 +25,14 @@ pub struct AppState {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SshDataPayload {
-    session_id: SessionId,
+    connection_id: ConnectionId,
     data: String,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SshClosedPayload {
-    session_id: SessionId,
+    connection_id: ConnectionId,
     reason: Option<String>,
 }
 
@@ -81,6 +81,7 @@ fn forget_host_key(state: State<AppState>, session_id: SessionId) -> Result<(), 
 }
 
 struct ConnectRequest {
+    connection_id: ConnectionId,
     session_id: SessionId,
     accept_host_key: bool,
     password: Option<String>,
@@ -97,7 +98,7 @@ async fn connect_session(
     events: UnboundedSender<SshEvent>,
     request: ConnectRequest,
 ) -> Result<(), AppError> {
-    let ConnectRequest { session_id, accept_host_key, password, remember_password, cols, rows } = request;
+    let ConnectRequest { connection_id, session_id, accept_host_key, password, remember_password, cols, rows } = request;
     // Verrous de base toujours relâchés avant le moindre `.await`.
     let (secret, known) = {
         let conn = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -107,9 +108,9 @@ async fn connect_session(
     };
     let typed: Option<Zeroizing<String>> = password.filter(|p| !p.is_empty()).map(Zeroizing::new);
     let chosen = choose_password(typed.clone(), secret.password)?;
-    let _ = ssh.disconnect(session_id);
+    let _ = ssh.disconnect(&connection_id);
     let params = ssh::ConnectParams {
-        session_id,
+        connection_id,
         host: secret.host.clone(),
         port: secret.port,
         username: secret.username.clone(),
@@ -140,6 +141,7 @@ async fn connect_session(
 #[tauri::command]
 async fn ssh_connect(
     state: State<'_, AppState>,
+    connection_id: ConnectionId,
     session_id: SessionId,
     accept_host_key: bool,
     password: Option<String>,
@@ -151,38 +153,38 @@ async fn ssh_connect(
         &state.db,
         &state.ssh,
         state.events.clone(),
-        ConnectRequest { session_id, accept_host_key, password, remember_password, cols, rows },
+        ConnectRequest { connection_id, session_id, accept_host_key, password, remember_password, cols, rows },
     )
     .await
 }
 
 #[tauri::command]
-fn ssh_disconnect(state: State<AppState>, session_id: SessionId) -> Result<(), AppError> {
-    state.ssh.disconnect(session_id)
+fn ssh_disconnect(state: State<AppState>, connection_id: ConnectionId) -> Result<(), AppError> {
+    state.ssh.disconnect(&connection_id)
 }
 
 #[tauri::command]
-fn ssh_send(state: State<AppState>, session_id: SessionId, data: String) -> Result<(), AppError> {
+fn ssh_send(state: State<AppState>, connection_id: ConnectionId, data: String) -> Result<(), AppError> {
     let bytes = BASE64
         .decode(data.as_bytes())
         .map_err(|_| AppError::Validation("données terminal invalides".into()))?;
-    state.ssh.send_input(session_id, bytes)
+    state.ssh.send_input(&connection_id, bytes)
 }
 
 #[tauri::command]
-fn ssh_resize(state: State<AppState>, session_id: SessionId, cols: u32, rows: u32) -> Result<(), AppError> {
-    state.ssh.resize(session_id, cols, rows)
+fn ssh_resize(state: State<AppState>, connection_id: ConnectionId, cols: u32, rows: u32) -> Result<(), AppError> {
+    state.ssh.resize(&connection_id, cols, rows)
 }
 
 #[tauri::command]
 fn ssh_run(
     state: State<AppState>,
-    session_id: SessionId,
+    connection_id: ConnectionId,
     command_id: i64,
     execute: bool,
 ) -> Result<(), AppError> {
     let body = library::command_body(&lock_db(&state), command_id)?;
-    state.ssh.run_text(session_id, &body, execute)
+    state.ssh.run_text(&connection_id, &body, execute)
 }
 
 #[tauri::command]
@@ -231,22 +233,22 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events_rx.recv().await {
                     match event {
-                        SshEvent::Data { session_id, generation, data } => {
-                            if !bridge_ssh.is_current(session_id, generation) {
+                        SshEvent::Data { connection_id, generation, data } => {
+                            if !bridge_ssh.is_current(&connection_id, generation) {
                                 continue;
                             }
                             let _ = app_handle.emit(
                                 "ssh://data",
-                                SshDataPayload { session_id, data: BASE64.encode(data) },
+                                SshDataPayload { connection_id, data: BASE64.encode(data) },
                             );
                         }
-                        SshEvent::Closed { session_id, generation, reason } => {
-                            if !bridge_ssh.remove_if(session_id, generation) {
+                        SshEvent::Closed { connection_id, generation, reason } => {
+                            if !bridge_ssh.remove_if(&connection_id, generation) {
                                 continue;
                             }
                             let _ = app_handle.emit(
                                 "ssh://closed",
-                                SshClosedPayload { session_id, reason },
+                                SshClosedPayload { connection_id, reason },
                             );
                         }
                     }
@@ -322,6 +324,7 @@ mod tests {
             &ssh,
             tx,
             ConnectRequest {
+                connection_id: "c1".into(),
                 session_id: saved.id,
                 accept_host_key: true,
                 password: Some("mauvais".into()),
@@ -335,7 +338,7 @@ mod tests {
         assert!(matches!(err, AppError::AuthFailed));
         let conn = db.lock().unwrap();
         assert_eq!(store::session_secret(&conn, saved.id).unwrap().password.unwrap().as_str(), "premier");
-        assert!(!ssh.is_connected(saved.id));
+        assert!(!ssh.is_connected("c1"));
     }
 
     #[tokio::test]
@@ -353,6 +356,7 @@ mod tests {
             &ssh,
             tx,
             ConnectRequest {
+                connection_id: "c1".into(),
                 session_id: saved.id,
                 accept_host_key: true,
                 password: Some("s3cret".into()),
@@ -363,7 +367,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(ssh.is_connected(saved.id));
+        assert!(ssh.is_connected("c1"));
         {
             let conn = db.lock().unwrap();
             assert_eq!(store::session_secret(&conn, saved.id).unwrap().password.unwrap().as_str(), "s3cret");
@@ -376,6 +380,7 @@ mod tests {
             &ssh,
             tx2,
             ConnectRequest {
+                connection_id: "c2".into(),
                 session_id: saved.id,
                 accept_host_key: false,
                 password: None,
@@ -386,7 +391,59 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(ssh.is_connected(saved.id));
-        ssh.disconnect(saved.id).unwrap();
+        assert!(ssh.is_connected("c2"));
+        ssh.disconnect("c2").unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_session_opens_two_consoles_for_same_session() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let db = Mutex::new(store::open_in_memory().unwrap());
+        let saved = {
+            let conn = db.lock().unwrap();
+            store::save_session(&conn, session_input(addr, PasswordChange::Set { value: "s3cret".into() })).unwrap()
+        };
+        let ssh = SshManager::new();
+        let (tx1, _rx1) = unbounded_channel();
+        connect_session(
+            &db,
+            &ssh,
+            tx1,
+            ConnectRequest {
+                connection_id: "c1".into(),
+                session_id: saved.id,
+                accept_host_key: true,
+                password: None,
+                remember_password: false,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap();
+        let (tx2, _rx2) = unbounded_channel();
+        connect_session(
+            &db,
+            &ssh,
+            tx2,
+            ConnectRequest {
+                connection_id: "c2".into(),
+                session_id: saved.id,
+                accept_host_key: false,
+                password: None,
+                remember_password: false,
+                cols: 100,
+                rows: 30,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ssh.is_connected("c1"));
+        assert!(ssh.is_connected("c2"));
+        // Fermer la première console ne touche pas la seconde.
+        ssh.disconnect("c1").unwrap();
+        assert!(!ssh.is_connected("c1"));
+        assert!(ssh.is_connected("c2"));
+        ssh.disconnect("c2").unwrap();
     }
 }

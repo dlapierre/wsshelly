@@ -31,6 +31,9 @@
             <button id="btn-new-command" class="icon-btn" type="button" title="Nouvelle commande (Ctrl+Maj+N)" aria-label="Nouvelle commande">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             </button>
+            <button id="btn-library-menu" class="icon-btn" type="button" title="Options des commandes" aria-label="Options des commandes" aria-haspopup="menu">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+            </button>
           </div>
         </header>
         <div class="search-wrap">
@@ -42,8 +45,7 @@
           <button id="filter-favorites" class="chip-btn" type="button" aria-pressed="false">★ Favoris</button>
           <button id="btn-clear-filters" class="chip-btn" type="button" hidden>Effacer les filtres</button>
         </div>
-        <div id="folder-tree" class="folder-tree"></div>
-        <ul id="command-list" class="command-list"></ul>
+        <div id="folder-tree" class="folder-tree" aria-label="Dossiers et commandes"></div>
         <p id="commands-empty" class="empty-hint" hidden></p>
       </section>
     </aside>
@@ -61,7 +63,7 @@
       </div>
       <footer id="status-bar">
         <span id="status-connection"><span id="status-dot" class="dot"></span><span id="status-text">Aucune session active</span></span>
-        <span id="status-hint">Clic : exécuter · Ctrl+clic : insérer</span>
+        <span id="status-hint">Clic : insérer · Ctrl+clic : exécuter · Glisser vers le terminal</span>
       </footer>
     </main>
   </div>

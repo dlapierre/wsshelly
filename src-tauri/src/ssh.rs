@@ -14,19 +14,24 @@ use crate::store::HostKey;
 
 pub type SessionId = i64;
 
-/// Événements émis par une session SSH vers la couche applicative.
+/// Identifiant d'une console/connexion (un onglet). Plusieurs connexions peuvent
+/// partager la même session (même hôte) : tout le gestionnaire SSH est indexé par
+/// `ConnectionId`, pas par session.
+pub type ConnectionId = String;
+
+/// Événements émis par une connexion SSH vers la couche applicative.
 /// `generation` identifie la connexion : les événements d'une connexion remplacée
-/// (même `session_id`) sont ignorés par le pont.
+/// (même `connection_id`) sont ignorés par le pont.
 pub enum SshEvent {
-    Data { session_id: SessionId, generation: u64, data: Vec<u8> },
-    Closed { session_id: SessionId, generation: u64, reason: Option<String> },
+    Data { connection_id: ConnectionId, generation: u64, data: Vec<u8> },
+    Closed { connection_id: ConnectionId, generation: u64, reason: Option<String> },
 }
 
 /// Chaque nouvelle connexion SSH reçoit une génération unique, y compris pour un même onglet.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub struct ConnectParams {
-    pub session_id: SessionId,
+    pub connection_id: ConnectionId,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -44,15 +49,15 @@ enum SshRequest {
 }
 
 pub struct SshConnection {
-    session_id: SessionId,
+    connection_id: ConnectionId,
     generation: u64,
     tx: UnboundedSender<SshRequest>,
     _task: JoinHandle<()>,
 }
 
 impl SshConnection {
-    pub fn session_id(&self) -> SessionId {
-        self.session_id
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
     }
 
     pub fn generation(&self) -> u64 {
@@ -194,9 +199,10 @@ pub async fn connect(
     };
 
     let (tx, mut rx) = unbounded_channel::<SshRequest>();
-    let session_id = params.session_id;
+    let connection_id = params.connection_id;
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let task_events = events;
+    let task_connection_id = connection_id.clone();
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -217,17 +223,25 @@ pub async fn connect(
                 },
                 msg = channel.wait() => match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        let _ = task_events.send(SshEvent::Data { session_id, generation, data: data.to_vec() });
+                        let _ = task_events.send(SshEvent::Data {
+                            connection_id: task_connection_id.clone(),
+                            generation,
+                            data: data.to_vec(),
+                        });
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
             }
         }
-        let _ = task_events.send(SshEvent::Closed { session_id, generation, reason: None });
+        let _ = task_events.send(SshEvent::Closed {
+            connection_id: task_connection_id,
+            generation,
+            reason: None,
+        });
     });
 
-    Ok((SshConnection { session_id, generation, tx, _task: task }, new_host_key))
+    Ok((SshConnection { connection_id, generation, tx, _task: task }, new_host_key))
 }
 
 /// Envoie `body + "\r"` si `execute`, `body` seul sinon (insertion sans exécution).
@@ -243,7 +257,7 @@ pub fn run_text(conn: &SshConnection, body: &str, execute: bool) -> Result<(), A
 
 #[derive(Default)]
 pub struct SshManager {
-    conns: Mutex<HashMap<SessionId, SshConnection>>,
+    conns: Mutex<HashMap<ConnectionId, SshConnection>>,
 }
 
 impl SshManager {
@@ -252,7 +266,8 @@ impl SshManager {
     }
 
     pub fn insert(&self, conn: SshConnection) {
-        let previous = self.conns.lock().unwrap().insert(conn.session_id, conn);
+        let key = conn.connection_id.clone();
+        let previous = self.conns.lock().unwrap().insert(key, conn);
         if let Some(previous) = previous {
             previous.close();
         }
@@ -260,10 +275,10 @@ impl SshManager {
 
     /// Retire la connexion `id` seulement si sa génération est encore `generation`.
     /// Un `Closed` retardé d'une ancienne connexion ne peut donc pas retirer la nouvelle.
-    pub fn remove_if(&self, id: SessionId, generation: u64) -> bool {
+    pub fn remove_if(&self, id: &str, generation: u64) -> bool {
         let mut conns = self.conns.lock().unwrap();
-        if conns.get(&id).is_some_and(|conn| conn.generation == generation) {
-            conns.remove(&id);
+        if conns.get(id).is_some_and(|conn| conn.generation == generation) {
+            conns.remove(id);
             true
         } else {
             false
@@ -271,38 +286,38 @@ impl SshManager {
     }
 
     /// Vrai si la connexion `generation` est toujours la connexion courante de `id`.
-    pub fn is_current(&self, id: SessionId, generation: u64) -> bool {
+    pub fn is_current(&self, id: &str, generation: u64) -> bool {
         self.conns
             .lock()
             .unwrap()
-            .get(&id)
+            .get(id)
             .is_some_and(|conn| conn.generation == generation)
     }
 
-    pub fn is_connected(&self, id: SessionId) -> bool {
-        self.conns.lock().unwrap().contains_key(&id)
+    pub fn is_connected(&self, id: &str) -> bool {
+        self.conns.lock().unwrap().contains_key(id)
     }
 
-    fn with_conn<T>(&self, id: SessionId, f: impl FnOnce(&SshConnection) -> Result<T, AppError>) -> Result<T, AppError> {
+    fn with_conn<T>(&self, id: &str, f: impl FnOnce(&SshConnection) -> Result<T, AppError>) -> Result<T, AppError> {
         let guard = self.conns.lock().unwrap();
-        let conn = guard.get(&id).ok_or(AppError::NotConnected)?;
+        let conn = guard.get(id).ok_or(AppError::NotConnected)?;
         f(conn)
     }
 
-    pub fn send_input(&self, id: SessionId, data: Vec<u8>) -> Result<(), AppError> {
+    pub fn send_input(&self, id: &str, data: Vec<u8>) -> Result<(), AppError> {
         self.with_conn(id, |conn| conn.send_input(data))
     }
 
-    pub fn resize(&self, id: SessionId, cols: u32, rows: u32) -> Result<(), AppError> {
+    pub fn resize(&self, id: &str, cols: u32, rows: u32) -> Result<(), AppError> {
         self.with_conn(id, |conn| conn.resize(cols, rows))
     }
 
-    pub fn run_text(&self, id: SessionId, body: &str, execute: bool) -> Result<(), AppError> {
+    pub fn run_text(&self, id: &str, body: &str, execute: bool) -> Result<(), AppError> {
         self.with_conn(id, |conn| run_text(conn, body, execute))
     }
 
-    pub fn disconnect(&self, id: SessionId) -> Result<(), AppError> {
-        let conn = self.conns.lock().unwrap().remove(&id).ok_or(AppError::NotConnected)?;
+    pub fn disconnect(&self, id: &str) -> Result<(), AppError> {
+        let conn = self.conns.lock().unwrap().remove(id).ok_or(AppError::NotConnected)?;
         conn.close();
         Ok(())
     }
@@ -440,9 +455,15 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use zeroize::Zeroizing;
 
-    fn params(addr: SocketAddr, password: &str, known: Option<HostKey>, accept: bool) -> ConnectParams {
+    fn connect_params(
+        connection_id: &str,
+        addr: SocketAddr,
+        password: &str,
+        known: Option<HostKey>,
+        accept: bool,
+    ) -> ConnectParams {
         ConnectParams {
-            session_id: 1,
+            connection_id: connection_id.into(),
             host: "127.0.0.1".into(),
             port: addr.port(),
             username: "david".into(),
@@ -452,6 +473,10 @@ mod tests {
             known,
             accept_host_key: accept,
         }
+    }
+
+    fn params(addr: SocketAddr, password: &str, known: Option<HostKey>, accept: bool) -> ConnectParams {
+        connect_params("c1", addr, password, known, accept)
     }
 
     async fn connect_test(
@@ -586,20 +611,20 @@ mod tests {
         let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
         let (res, mut rx) = connect_test(addr, "s3cret", None, true).await;
         let (conn, _) = res.unwrap();
-        let id = conn.session_id();
+        let id = conn.connection_id().to_string();
         let manager = SshManager::new();
         manager.insert(conn);
-        assert!(manager.is_connected(id));
+        assert!(manager.is_connected(&id));
         assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"$ ");
-        manager.run_text(id, "id", false).unwrap();
+        manager.run_text(&id, "id", false).unwrap();
         assert!(next_data(&mut rx, Duration::from_millis(250)).await.is_none());
-        manager.disconnect(id).unwrap();
+        manager.disconnect(&id).unwrap();
         assert!(next_closed(&mut rx, Duration::from_secs(2)).await.is_some());
-        assert!(!manager.is_connected(id));
-        assert!(matches!(manager.run_text(id, "id", true), Err(AppError::NotConnected)));
-        assert!(matches!(manager.send_input(id, b"x".to_vec()), Err(AppError::NotConnected)));
-        assert!(matches!(manager.resize(id, 80, 24), Err(AppError::NotConnected)));
-        assert!(matches!(manager.disconnect(id), Err(AppError::NotConnected)));
+        assert!(!manager.is_connected(&id));
+        assert!(matches!(manager.run_text(&id, "id", true), Err(AppError::NotConnected)));
+        assert!(matches!(manager.send_input(&id, b"x".to_vec()), Err(AppError::NotConnected)));
+        assert!(matches!(manager.resize(&id, 80, 24), Err(AppError::NotConnected)));
+        assert!(matches!(manager.disconnect(&id), Err(AppError::NotConnected)));
     }
 
     #[tokio::test]
@@ -607,14 +632,42 @@ mod tests {
         let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
         let (res, mut rx) = connect_test(addr, "s3cret", None, true).await;
         let (conn, _) = res.unwrap();
-        let id = conn.session_id();
+        let id = conn.connection_id().to_string();
         let manager = SshManager::new();
         manager.insert(conn);
         assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"$ ");
-        manager.resize(id, 120, 40).unwrap();
-        manager.send_input(id, b"echo ok\r".to_vec()).unwrap();
+        manager.resize(&id, 120, 40).unwrap();
+        manager.send_input(&id, b"echo ok\r".to_vec()).unwrap();
         assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"ran:echo ok\r\n$ ");
-        assert!(matches!(manager.run_text(999, "ls", true), Err(AppError::NotConnected)));
+        assert!(matches!(manager.run_text("inconnue", "ls", true), Err(AppError::NotConnected)));
+    }
+
+    #[tokio::test]
+    async fn two_connections_same_session_are_independent() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let (tx1, mut rx1) = unbounded_channel();
+        let (conn1, _) = connect(connect_params("c1", addr, "s3cret", None, true), tx1).await.unwrap();
+        let (tx2, mut rx2) = unbounded_channel();
+        let (conn2, _) = connect(connect_params("c2", addr, "s3cret", None, true), tx2).await.unwrap();
+        let manager = SshManager::new();
+        manager.insert(conn1);
+        manager.insert(conn2);
+        assert!(manager.is_connected("c1"));
+        assert!(manager.is_connected("c2"));
+        assert_eq!(next_data(&mut rx1, Duration::from_secs(2)).await.unwrap(), b"$ ");
+        assert_eq!(next_data(&mut rx2, Duration::from_secs(2)).await.unwrap(), b"$ ");
+        manager.send_input("c1", b"echo un\r".to_vec()).unwrap();
+        assert_eq!(next_data(&mut rx1, Duration::from_secs(2)).await.unwrap(), b"ran:echo un\r\n$ ");
+        assert!(
+            next_data(&mut rx2, Duration::from_millis(200)).await.is_none(),
+            "la console 2 ne doit pas recevoir la sortie de la console 1"
+        );
+        manager.disconnect("c1").unwrap();
+        assert!(next_closed(&mut rx1, Duration::from_secs(2)).await.is_some());
+        assert!(!manager.is_connected("c1"));
+        assert!(manager.is_connected("c2"));
+        manager.run_text("c2", "uptime", true).unwrap();
+        assert_eq!(next_data(&mut rx2, Duration::from_secs(2)).await.unwrap(), b"ran:uptime\r\n$ ");
     }
 
     #[tokio::test]
@@ -630,11 +683,11 @@ mod tests {
         let gen2 = conn2.generation();
         assert_ne!(gen1, gen2);
         manager.insert(conn2);
-        assert!(!manager.remove_if(1, gen1), "un Closed d'une ancienne génération ne doit pas retirer la nouvelle connexion");
-        assert!(manager.is_connected(1));
-        assert!(manager.is_current(1, gen2));
-        assert!(!manager.is_current(1, gen1));
-        assert!(manager.remove_if(1, gen2));
-        assert!(!manager.is_connected(1));
+        assert!(!manager.remove_if("c1", gen1), "un Closed d'une ancienne génération ne doit pas retirer la nouvelle connexion");
+        assert!(manager.is_connected("c1"));
+        assert!(manager.is_current("c1", gen2));
+        assert!(!manager.is_current("c1", gen1));
+        assert!(manager.remove_if("c1", gen2));
+        assert!(!manager.is_connected("c1"));
     }
 }

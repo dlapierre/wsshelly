@@ -1,11 +1,12 @@
 import {
   errorMessage,
-  buildFolderTree,
   folderOptions,
   parseTags,
   decodeBase64ToBytes,
   encodeBase64,
   connectFlow,
+  visibleFolderIds,
+  buildLibraryView,
 } from './lib.js';
 
 const { invoke } = window.__TAURI__.core;
@@ -25,6 +26,7 @@ const ICONS = {
   chevron: `<svg ${SVG_ATTRS} width="12" height="12"><path d="M6 9l6 6 6-6"/></svg>`,
   layers: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>`,
   copy: `<svg ${SVG_ATTRS}><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`,
+  terminal: `<svg ${SVG_ATTRS}><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>`,
 };
 
 const TERMINAL_THEME = {
@@ -54,11 +56,41 @@ const TERMINAL_THEME = {
 const state = {
   sessions: [],
   library: { folders: [], commands: [], tags: [] },
-  filter: { search: '', folderId: null, tag: null, favoritesOnly: false },
-  tabs: new Map(), // sessionId -> { session, term, fit, el, status, observer }
+  filter: { search: '', tag: null, favoritesOnly: false },
+  // Chaque onglet est une console indépendante, indexée par identifiant de connexion :
+  // plusieurs onglets peuvent pointer sur la même session (même hôte).
+  tabs: new Map(), // connectionId -> { id, session, term, fit, el, status, observer }
   activeId: null,
-  collapsedFolders: new Set(),
+  expandedFolders: new Set(),
+  rootExpanded: true,
+  settings: { directExecute: false },
 };
+
+const SETTINGS_KEY = 'wsshelly.settings';
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (typeof parsed?.directExecute === 'boolean') state.settings.directExecute = parsed.directExecute;
+  } catch {
+    // Préférences illisibles : on garde les valeurs par défaut (exécution directe désactivée).
+  }
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+  } catch {
+    // Stockage local indisponible : la préférence reste valable pour la session.
+  }
+}
+
+let connectionSeq = 0;
+function nextConnectionId() {
+  connectionSeq += 1;
+  return `c${connectionSeq}-${Date.now().toString(36)}`;
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -272,21 +304,33 @@ function dotClassForStatus(status) {
   return '';
 }
 
+function tabsForSession(sessionId) {
+  return [...state.tabs.values()].filter((tab) => tab.session.id === sessionId);
+}
+
+function sessionDotStatus(sessionId) {
+  const tabs = tabsForSession(sessionId);
+  if (tabs.some((tab) => tab.status === 'connected')) return 'connected';
+  if (tabs.some((tab) => tab.status === 'connecting')) return 'connecting';
+  if (tabs.some((tab) => tab.status === 'closed' || tab.status === 'closing')) return 'closed';
+  return null;
+}
+
 function renderSessions() {
   const list = el('session-list');
   list.innerHTML = '';
   el('sessions-empty').hidden = state.sessions.length > 0;
+  const activeTab = state.activeId !== null ? state.tabs.get(state.activeId) : null;
 
   for (const session of state.sessions) {
-    const tab = state.tabs.get(session.id);
     const li = document.createElement('li');
-    li.className = `session-item${state.activeId === session.id ? ' active' : ''}`;
+    li.className = `session-item${activeTab?.session.id === session.id ? ' active' : ''}`;
     li.tabIndex = 0;
     li.setAttribute('role', 'button');
     li.title = `${session.name} — ${session.username}@${session.host}:${session.port}`;
 
     const dot = document.createElement('span');
-    dot.className = `dot${dotClassForStatus(tab?.status)}`;
+    dot.className = `dot${dotClassForStatus(sessionDotStatus(session.id))}`;
     li.appendChild(dot);
 
     const main = document.createElement('div');
@@ -303,6 +347,7 @@ function renderSessions() {
     const actions = document.createElement('div');
     actions.className = 'row-actions';
     actions.append(
+      iconButton(ICONS.terminal, 'Nouvelle console sur cet hôte', (event) => { event.stopPropagation(); connectSession(session, { newConsole: true }); }),
       iconButton(ICONS.edit, 'Modifier la session', (event) => { event.stopPropagation(); openSessionModal(session); }),
       iconButton(ICONS.copy, 'Dupliquer la session', (event) => { event.stopPropagation(); duplicateSession(session); }),
       iconButton(ICONS.trash, 'Supprimer la session', (event) => { event.stopPropagation(); deleteSession(session); }, { danger: true }),
@@ -579,6 +624,13 @@ function showActivePane() {
   }
 }
 
+function tabLabel(tab) {
+  const siblings = tabsForSession(tab.session.id);
+  if (siblings.length <= 1) return tab.session.name;
+  const index = siblings.findIndex((item) => item.id === tab.id);
+  return `${tab.session.name} (${index + 1})`;
+}
+
 function activateTab(id) {
   const tab = state.tabs.get(id);
   if (!tab) return;
@@ -592,7 +644,7 @@ function activateTab(id) {
     if (!current) return;
     try { current.fit.fit(); } catch { /* onglet en cours de masquage */ }
     if (current.status === 'connected') {
-      invoke('ssh_resize', { sessionId: id, cols: current.term.cols, rows: current.term.rows }).catch(() => {});
+      invoke('ssh_resize', { connectionId: id, cols: current.term.cols, rows: current.term.rows }).catch(() => {});
     }
     current.term.focus();
   });
@@ -603,7 +655,7 @@ function disposeTab(id) {
   if (!tab) return;
   if (tab.status === 'connected') {
     tab.status = 'closing';
-    invoke('ssh_disconnect', { sessionId: id }).catch(() => {});
+    invoke('ssh_disconnect', { connectionId: id }).catch(() => {});
   }
   tab.observer?.disconnect();
   try { tab.term.dispose(); } catch { /* déjà libéré */ }
@@ -619,15 +671,24 @@ function disposeTab(id) {
   updateStatus();
 }
 
-async function connectSession(session) {
-  const existing = state.tabs.get(session.id);
-  if (existing) {
-    if (existing.status === 'connected') { activateTab(session.id); return; }
-    if (existing.status === 'connecting') return;
-    disposeTab(session.id);
+/**
+ * Ouvre une console sur `session`. Sans `newConsole`, active la console déjà ouverte
+ * de cette session (ou en ouvre une première). Avec `newConsole`, ouvre toujours un
+ * nouvel onglet, même si une console est déjà ouverte sur le même hôte.
+ */
+async function connectSession(session, { newConsole = false } = {}) {
+  if (!newConsole) {
+    const existing = tabsForSession(session.id)[0];
+    if (existing) {
+      if (existing.status === 'connected' || existing.status === 'connecting') {
+        activateTab(existing.id);
+        return;
+      }
+      disposeTab(existing.id);
+    }
   }
 
-  const id = session.id;
+  const id = nextConnectionId();
   const pane = document.createElement('div');
   pane.className = 'terminal-pane hidden';
   const host = document.createElement('div');
@@ -648,19 +709,19 @@ async function connectSession(session) {
   term.open(host);
   fit.fit();
 
-  const tab = { session, term, fit, el: pane, status: 'connecting', observer: null };
+  const tab = { id, session, term, fit, el: pane, status: 'connecting', observer: null };
   state.tabs.set(id, tab);
   activateTab(id);
 
   term.onData((data) => {
-    invoke('ssh_send', { sessionId: id, data: encodeBase64(data) }).catch(() => {});
+    invoke('ssh_send', { connectionId: id, data: encodeBase64(data) }).catch(() => {});
   });
 
   const observer = new ResizeObserver(() => {
     if (!state.tabs.has(id)) return;
     try { fit.fit(); } catch { /* onglet masqué */ }
     if (tab.status === 'connected') {
-      invoke('ssh_resize', { sessionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
+      invoke('ssh_resize', { connectionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
     }
   });
   observer.observe(host);
@@ -675,6 +736,7 @@ async function connectSession(session) {
     const result = await connectFlow({
       session,
       invoke,
+      connectionId: id,
       cols: term.cols,
       rows: term.rows,
       askPassword: (target) => askPassword(target),
@@ -685,12 +747,12 @@ async function connectSession(session) {
       return;
     }
     if (!state.tabs.has(id)) {
-      invoke('ssh_disconnect', { sessionId: id }).catch(() => {});
+      invoke('ssh_disconnect', { connectionId: id }).catch(() => {});
       return;
     }
     tab.status = 'connected';
     try { fit.fit(); } catch { /* panneau non mesurable */ }
-    invoke('ssh_resize', { sessionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
+    invoke('ssh_resize', { connectionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
     renderTabs();
     renderSessions();
     updateStatus();
@@ -705,22 +767,24 @@ function renderTabs() {
   const bar = el('tab-bar');
   bar.innerHTML = '';
   for (const [id, tab] of state.tabs) {
+    const label = tabLabel(tab);
     const item = document.createElement('div');
     item.className = `tab${state.activeId === id ? ' active' : ''}`;
     item.setAttribute('role', 'tab');
     item.setAttribute('aria-selected', state.activeId === id ? 'true' : 'false');
     item.tabIndex = 0;
+    item.title = `${tab.session.username}@${tab.session.host}:${tab.session.port}`;
 
     const dot = document.createElement('span');
     dot.className = `dot${dotClassForStatus(tab.status)}`;
     const name = document.createElement('span');
     name.className = 'tab-name';
-    name.textContent = tab.session.name;
+    name.textContent = label;
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'icon-btn sm tab-close';
-    closeBtn.title = 'Fermer la session';
-    closeBtn.setAttribute('aria-label', `Fermer ${tab.session.name}`);
+    closeBtn.title = 'Fermer la console';
+    closeBtn.setAttribute('aria-label', `Fermer ${label}`);
     closeBtn.innerHTML = ICONS.close;
     closeBtn.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -730,6 +794,7 @@ function renderTabs() {
     item.append(dot, name, closeBtn);
     item.addEventListener('click', () => activateTab(id));
     item.addEventListener('keydown', (event) => {
+      if (event.target !== event.currentTarget) return;
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         activateTab(id);
@@ -752,25 +817,25 @@ function updateStatus() {
   const statusClass = tab.status === 'connected' ? ' connected' : tab.status === 'connecting' ? ' connecting' : ' closed';
   dot.className = `dot${statusClass}`;
   const label = tab.status === 'connected' ? 'connecté' : tab.status === 'connecting' ? 'connexion…' : 'déconnecté';
-  text.textContent = `${session.name} · ${session.username}@${session.host}:${session.port} · ${label}`;
+  text.textContent = `${tabLabel(tab)} · ${session.username}@${session.host}:${session.port} · ${label}`;
 }
 
 async function bindSshEvents() {
   await listen('ssh://data', (event) => {
     const payload = event.payload;
-    const tab = state.tabs.get(payload.sessionId);
+    const tab = state.tabs.get(payload.connectionId);
     if (tab) tab.term.write(decodeBase64ToBytes(payload.data));
   });
   await listen('ssh://closed', (event) => {
     const payload = event.payload;
-    const tab = state.tabs.get(payload.sessionId);
+    const tab = state.tabs.get(payload.connectionId);
     if (!tab || tab.status !== 'connected') return;
     tab.status = 'closed';
     tab.term.write('\r\n\x1b[38;5;244m[connexion fermée]\x1b[0m\r\n');
     renderTabs();
     renderSessions();
     updateStatus();
-    toast(`Session « ${tab.session.name} » déconnectée`, 'info');
+    toast(`Console « ${tabLabel(tab)} » déconnectée`, 'info');
   });
 }
 
@@ -780,11 +845,12 @@ let searchTimer = null;
 
 function hasActiveFilters() {
   const f = state.filter;
-  return Boolean(f.search.trim() || f.folderId !== null || f.tag !== null || f.favoritesOnly);
+  return Boolean(f.search.trim() || f.tag !== null || f.favoritesOnly);
 }
 
 function resetFilters() {
-  state.filter = { search: '', folderId: null, tag: null, favoritesOnly: false };
+  clearTimeout(searchTimer);
+  state.filter = { search: '', tag: null, favoritesOnly: false };
   el('command-search').value = '';
 }
 
@@ -792,16 +858,12 @@ async function refreshLibrary() {
   try {
     state.library = await invoke('list_library', { filter: state.filter });
   } catch (err) {
-    if (err?.code === 'folder_not_found') {
-      // Dossier supprimé entre-temps : on revient à « Tous les dossiers ».
-      state.filter.folderId = null;
-      try {
-        state.library = await invoke('list_library', { filter: state.filter });
-      } catch (retryErr) {
-        toast(errorMessage(retryErr), 'error');
-      }
-    } else {
-      toast(errorMessage(err), 'error');
+    toast(errorMessage(err), 'error');
+  }
+  // Sous filtre, déplier les dossiers qui contiennent des résultats.
+  if (hasActiveFilters()) {
+    for (const id of visibleFolderIds(state.library.folders, state.library.commands)) {
+      state.expandedFolders.add(id);
     }
   }
   renderLibrary();
@@ -812,8 +874,7 @@ function renderLibrary() {
   el('filter-favorites').setAttribute('aria-pressed', String(state.filter.favoritesOnly));
   el('btn-clear-filters').hidden = !hasActiveFilters();
   renderTagFilters();
-  renderFolderTree();
-  renderCommandList();
+  renderLibraryTree();
 }
 
 function renderTagFilters() {
@@ -833,77 +894,119 @@ function renderTagFilters() {
   }
 }
 
-function renderFolderTree() {
+function toggleFolder(folderId) {
+  if (state.expandedFolders.has(folderId)) state.expandedFolders.delete(folderId);
+  else state.expandedFolders.add(folderId);
+  renderLibraryTree();
+}
+
+/**
+ * Arborescence dépliable : « Tous les dossiers » (racine), dossiers et commandes
+ * regroupées sous leur dossier. Cliquer un dossier le déplie (commandes visibles),
+ * re-cliquer le replie (commandes masquées).
+ */
+function renderLibraryTree() {
   const tree = el('folder-tree');
   tree.innerHTML = '';
-
-  const rootRow = document.createElement('div');
-  rootRow.className = `folder-row${state.filter.folderId === null ? ' selected' : ''}`;
-  const rootToggle = document.createElement('span');
-  rootToggle.className = 'folder-toggle leaf';
-  const rootBtn = document.createElement('button');
-  rootBtn.type = 'button';
-  rootBtn.className = 'folder-name';
-  rootBtn.innerHTML = ICONS.layers;
-  rootBtn.appendChild(document.createTextNode('Tous les dossiers'));
-  rootBtn.addEventListener('click', () => {
-    if (state.filter.folderId !== null) {
-      state.filter.folderId = null;
-      refreshLibrary();
-    }
+  const items = buildLibraryView({
+    folders: state.library.folders,
+    commands: state.library.commands,
+    filterActive: hasActiveFilters(),
+    expandedFolders: state.expandedFolders,
+    rootExpanded: state.rootExpanded,
   });
-  rootRow.append(rootToggle, rootBtn);
-  tree.appendChild(rootRow);
 
-  const renderNodes = (nodes, depth) => {
-    for (const node of nodes) {
+  for (const item of items) {
+    if (item.type === 'root') {
       const row = document.createElement('div');
-      row.className = `folder-row${state.filter.folderId === node.id ? ' selected' : ''}`;
-      row.style.paddingLeft = `${depth * 14}px`;
-      row.dataset.folderId = String(node.id);
-
-      const hasChildren = node.children.length > 0;
-      const collapsed = state.collapsedFolders.has(node.id);
+      row.className = 'folder-row root-row';
       const toggle = document.createElement('button');
       toggle.type = 'button';
-      toggle.className = `folder-toggle${hasChildren ? '' : ' leaf'}${collapsed ? ' collapsed' : ''}`;
+      toggle.className = `folder-toggle${item.expanded ? '' : ' collapsed'}`;
       toggle.innerHTML = ICONS.chevron;
-      toggle.title = collapsed ? 'Déplier' : 'Replier';
-      toggle.setAttribute('aria-label', collapsed ? `Déplier ${node.name}` : `Replier ${node.name}`);
-      toggle.setAttribute('aria-expanded', String(!collapsed));
-      toggle.addEventListener('click', (event) => {
-        event.stopPropagation();
-        if (collapsed) state.collapsedFolders.delete(node.id);
-        else state.collapsedFolders.add(node.id);
-        renderFolderTree();
-      });
+      toggle.title = item.expanded ? 'Replier toute la bibliothèque' : 'Déplier toute la bibliothèque';
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.setAttribute('aria-expanded', String(item.expanded));
+      const nameBtn = document.createElement('button');
+      nameBtn.type = 'button';
+      nameBtn.className = 'folder-name';
+      nameBtn.innerHTML = ICONS.layers;
+      nameBtn.appendChild(document.createTextNode('Tous les dossiers'));
+      nameBtn.setAttribute('aria-expanded', String(item.expanded));
+      const onToggle = () => {
+        state.rootExpanded = !state.rootExpanded;
+        renderLibraryTree();
+      };
+      toggle.addEventListener('click', (event) => { event.stopPropagation(); onToggle(); });
+      nameBtn.addEventListener('click', onToggle);
+      row.append(toggle, nameBtn);
+      tree.appendChild(row);
+    } else if (item.type === 'folder') {
+      const folder = item.folder;
+      const row = document.createElement('div');
+      row.className = 'folder-row';
+      row.style.paddingLeft = `${item.depth * 14}px`;
+      row.dataset.folderId = String(folder.id);
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = `folder-toggle${item.expanded ? '' : ' collapsed'}${item.hasChildren ? '' : ' leaf'}`;
+      toggle.innerHTML = ICONS.chevron;
+      toggle.title = item.expanded ? 'Replier le dossier' : 'Déplier le dossier';
+      toggle.setAttribute('aria-label', `${item.expanded ? 'Replier' : 'Déplier'} ${folder.name}`);
+      toggle.setAttribute('aria-expanded', String(item.expanded));
+      toggle.addEventListener('click', (event) => { event.stopPropagation(); toggleFolder(folder.id); });
 
       const nameBtn = document.createElement('button');
       nameBtn.type = 'button';
       nameBtn.className = 'folder-name';
       nameBtn.innerHTML = ICONS.folder;
-      nameBtn.appendChild(document.createTextNode(node.name));
-      nameBtn.title = node.name;
-      nameBtn.addEventListener('click', () => {
-        state.filter.folderId = state.filter.folderId === node.id ? null : node.id;
-        refreshLibrary();
-      });
+      nameBtn.appendChild(document.createTextNode(folder.name));
+      nameBtn.title = `${item.expanded ? 'Replier' : 'Déplier'} ${folder.name}`;
+      nameBtn.setAttribute('aria-expanded', String(item.expanded));
+      nameBtn.addEventListener('click', () => toggleFolder(folder.id));
 
       const actions = document.createElement('div');
       actions.className = 'row-actions';
       actions.append(
-        iconButton(ICONS.plus, 'Nouveau sous-dossier', (event) => { event.stopPropagation(); openFolderModal(null, node.id); }),
-        iconButton(ICONS.edit, 'Renommer ou déplacer', (event) => { event.stopPropagation(); openFolderModal(node); }),
-        iconButton(ICONS.trash, 'Supprimer le dossier', (event) => { event.stopPropagation(); deleteFolder(node); }, { danger: true }),
+        iconButton(ICONS.plus, 'Nouveau sous-dossier', (event) => { event.stopPropagation(); openFolderModal(null, folder.id); }),
+        iconButton(ICONS.edit, 'Renommer ou déplacer', (event) => { event.stopPropagation(); openFolderModal(folder); }),
+        iconButton(ICONS.trash, 'Supprimer le dossier', (event) => { event.stopPropagation(); deleteFolder(folder); }, { danger: true }),
       );
 
       row.append(toggle, nameBtn, actions);
       tree.appendChild(row);
-
-      if (hasChildren && !collapsed) renderNodes(node.children, depth + 1);
+    } else if (item.type === 'command') {
+      tree.appendChild(commandItem(item.command, item.depth));
     }
-  };
-  renderNodes(buildFolderTree(state.library.folders), 0);
+  }
+
+  renderLibraryEmptyState();
+}
+
+function renderLibraryEmptyState() {
+  const empty = el('commands-empty');
+  empty.innerHTML = '';
+  if (state.library.commands.length > 0) {
+    empty.hidden = true;
+    return;
+  }
+  empty.hidden = false;
+  const message = document.createElement('span');
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'btn sm';
+  if (hasActiveFilters()) {
+    message.textContent = 'Aucune commande ne correspond à votre recherche.';
+    action.textContent = 'Effacer les filtres';
+    action.addEventListener('click', () => { resetFilters(); refreshLibrary(); });
+  } else {
+    message.textContent = "Aucune commande pour l'instant. Ajoutez vos commandes récurrentes pour les lancer d'un clic.";
+    action.textContent = 'Nouvelle commande';
+    action.classList.add('primary');
+    action.addEventListener('click', () => openCommandModal());
+  }
+  empty.append(message, document.createElement('br'), action);
 }
 
 function folderPathLabel(folderId) {
@@ -920,119 +1023,127 @@ function folderPathLabel(folderId) {
   return parts.join(' / ');
 }
 
-function renderCommandList() {
-  const list = el('command-list');
-  const empty = el('commands-empty');
-  list.innerHTML = '';
-  empty.innerHTML = '';
-  const commands = state.library.commands;
+const DRAG_MIME = 'application/x-wsshelly-command';
 
-  if (commands.length === 0) {
-    empty.hidden = false;
-    const message = document.createElement('span');
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'btn sm';
-    if (hasActiveFilters()) {
-      message.textContent = 'Aucune commande ne correspond à votre recherche.';
-      action.textContent = 'Effacer les filtres';
-      action.addEventListener('click', () => { resetFilters(); refreshLibrary(); });
-    } else {
-      message.textContent = "Aucune commande pour l'instant. Ajoutez vos commandes récurrentes pour les lancer d'un clic.";
-      action.textContent = 'Nouvelle commande';
-      action.classList.add('primary');
-      action.addEventListener('click', () => openCommandModal());
-    }
-    empty.append(message, document.createElement('br'), action);
-  } else {
-    empty.hidden = true;
+function commandClickModeLabel() {
+  return state.settings.directExecute
+    ? 'Clic : exécuter · Ctrl+clic : insérer'
+    : 'Clic : insérer · Ctrl+clic : exécuter';
+}
+
+function updateInteractionHints() {
+  el('status-hint').textContent = `${commandClickModeLabel()} · Glisser vers le terminal : insérer (Ctrl : exécuter)`;
+  renderLibraryTree();
+}
+
+function toggleDirectExecute() {
+  state.settings.directExecute = !state.settings.directExecute;
+  saveSettings();
+  updateInteractionHints();
+  toast(
+    state.settings.directExecute
+      ? 'Exécution directe activée : clic = exécuter, Ctrl+clic = insérer.'
+      : 'Exécution directe désactivée : clic = insérer, Ctrl+clic = exécuter.',
+    'info',
+  );
+}
+
+function commandItem(cmd, depth) {
+  const li = document.createElement('li');
+  li.className = 'command-item';
+  li.tabIndex = 0;
+  li.setAttribute('role', 'button');
+  li.draggable = true;
+  li.dataset.commandId = String(cmd.id);
+  li.style.paddingLeft = `${10 + depth * 14}px`;
+  const path = folderPathLabel(cmd.folderId);
+  li.title = `${commandClickModeLabel()} · Glisser vers le terminal${path ? ` · Dossier : ${path}` : ''}`;
+
+  const head = document.createElement('div');
+  head.className = 'command-head';
+  const title = document.createElement('span');
+  title.className = 'command-title';
+  title.textContent = cmd.title;
+  head.appendChild(title);
+
+  if (cmd.favorite) {
+    const flag = document.createElement('span');
+    flag.className = 'command-flag';
+    flag.title = 'Favori';
+    flag.innerHTML = ICONS.starFilled;
+    head.appendChild(flag);
   }
 
-  for (const cmd of commands) {
-    const li = document.createElement('li');
-    li.className = 'command-item';
-    li.tabIndex = 0;
-    li.setAttribute('role', 'button');
-    const path = folderPathLabel(cmd.folderId);
-    li.title = `Clic : exécuter · Ctrl+clic : insérer${path ? ` · Dossier : ${path}` : ''}`;
-
-    const head = document.createElement('div');
-    head.className = 'command-head';
-    const title = document.createElement('span');
-    title.className = 'command-title';
-    title.textContent = cmd.title;
-    head.appendChild(title);
-
-    if (cmd.favorite) {
-      const flag = document.createElement('span');
-      flag.className = 'command-flag';
-      flag.title = 'Favori';
-      flag.innerHTML = ICONS.starFilled;
-      head.appendChild(flag);
-    }
-
-    const actions = document.createElement('div');
-    actions.className = 'command-actions';
-    actions.append(
-      iconButton(
-        cmd.favorite ? ICONS.starFilled : ICONS.star,
-        cmd.favorite ? 'Retirer des favoris' : 'Ajouter aux favoris',
-        async (event) => {
-          event.stopPropagation();
-          try {
-            await invoke('set_favorite', { id: cmd.id, favorite: !cmd.favorite });
-            await refreshLibrary();
-          } catch (err) {
-            toast(errorMessage(err), 'error');
-          }
-        },
-        { extraClass: cmd.favorite ? 'on' : '' },
-      ),
-      iconButton(ICONS.insert, 'Insérer sans exécuter', (event) => {
+  const actions = document.createElement('div');
+  actions.className = 'command-actions';
+  actions.append(
+    iconButton(
+      cmd.favorite ? ICONS.starFilled : ICONS.star,
+      cmd.favorite ? 'Retirer des favoris' : 'Ajouter aux favoris',
+      async (event) => {
         event.stopPropagation();
-        runCommand(cmd, false);
-      }),
-      iconButton(ICONS.more, "Plus d'actions", (event) => {
-        event.stopPropagation();
-        const rect = event.currentTarget.getBoundingClientRect();
-        showCommandMenu(cmd, rect.left, rect.bottom + 4);
-      }),
-    );
-    head.appendChild(actions);
-    li.appendChild(head);
+        try {
+          await invoke('set_favorite', { id: cmd.id, favorite: !cmd.favorite });
+          await refreshLibrary();
+        } catch (err) {
+          toast(errorMessage(err), 'error');
+        }
+      },
+      { extraClass: cmd.favorite ? 'on' : '' },
+    ),
+    iconButton(ICONS.insert, 'Insérer sans exécuter', (event) => {
+      event.stopPropagation();
+      runCommand(cmd, false);
+    }),
+    iconButton(ICONS.more, "Plus d'actions", (event) => {
+      event.stopPropagation();
+      const rect = event.currentTarget.getBoundingClientRect();
+      showCommandMenu(cmd, rect.left, rect.bottom + 4);
+    }),
+  );
+  head.appendChild(actions);
+  li.appendChild(head);
 
-    const body = document.createElement('div');
-    body.className = 'command-body';
-    body.textContent = cmd.body;
-    li.appendChild(body);
+  const body = document.createElement('div');
+  body.className = 'command-body';
+  body.textContent = cmd.body;
+  li.appendChild(body);
 
-    if (cmd.tags.length) {
-      const tags = document.createElement('div');
-      tags.className = 'command-tags';
-      for (const tag of cmd.tags) {
-        const chip = document.createElement('span');
-        chip.className = 'tag-chip';
-        chip.textContent = `#${tag}`;
-        tags.appendChild(chip);
-      }
-      li.appendChild(tags);
+  if (cmd.tags.length) {
+    const tags = document.createElement('div');
+    tags.className = 'command-tags';
+    for (const tag of cmd.tags) {
+      const chip = document.createElement('span');
+      chip.className = 'tag-chip';
+      chip.textContent = `#${tag}`;
+      tags.appendChild(chip);
     }
+    li.appendChild(tags);
+  }
 
-    li.addEventListener('click', (event) => runCommand(cmd, !(event.ctrlKey || event.metaKey)));
-    li.addEventListener('keydown', (event) => {
-      if (event.target !== event.currentTarget) return;
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        runCommand(cmd, !(event.ctrlKey || event.metaKey));
-      }
-    });
-    li.addEventListener('contextmenu', (event) => {
+  // Mode par défaut : clic = insérer (sans exécuter), Ctrl+clic = exécuter.
+  // Mode « exécution directe » : clic = exécuter, Ctrl+clic = insérer.
+  const activate = (event) => {
+    const ctrl = event.ctrlKey || event.metaKey;
+    runCommand(cmd, state.settings.directExecute ? !ctrl : ctrl);
+  };
+  li.addEventListener('click', activate);
+  li.addEventListener('keydown', (event) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      showCommandMenu(cmd, event.clientX, event.clientY);
-    });
-
-    list.appendChild(li);
-  }
+      activate(event);
+    }
+  });
+  li.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    showCommandMenu(cmd, event.clientX, event.clientY);
+  });
+  li.addEventListener('dragstart', (event) => {
+    event.dataTransfer.setData(DRAG_MIME, String(cmd.id));
+    event.dataTransfer.effectAllowed = 'copy';
+  });
+  return li;
 }
 
 function showCommandMenu(cmd, x, y) {
@@ -1049,17 +1160,46 @@ function showCommandMenu(cmd, x, y) {
 }
 
 async function runCommand(cmd, execute) {
+  await runCommandById(cmd.id, execute);
+}
+
+async function runCommandById(commandId, execute) {
   const tab = state.activeId !== null ? state.tabs.get(state.activeId) : null;
   if (!tab || tab.status !== 'connected') {
-    toast("Aucune session active : connectez-vous d'abord à une session.", 'warning');
+    toast("Aucune console active : connectez-vous d'abord à une session.", 'warning');
     return;
   }
   try {
-    await invoke('ssh_run', { sessionId: state.activeId, commandId: cmd.id, execute });
+    await invoke('ssh_run', { connectionId: tab.id, commandId, execute });
     tab.term.focus();
   } catch (err) {
     toast(errorMessage(err), 'error');
   }
+}
+
+/** Glisser une commande de la bibliothèque vers le terminal actif. */
+function bindTerminalDropZone() {
+  const area = el('terminal-area');
+  const carriesCommand = (event) => Array.from(event.dataTransfer?.types ?? []).includes(DRAG_MIME);
+
+  area.addEventListener('dragover', (event) => {
+    if (!carriesCommand(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    area.classList.add('drop-target');
+  });
+  area.addEventListener('dragleave', (event) => {
+    if (!area.contains(event.relatedTarget)) area.classList.remove('drop-target');
+  });
+  area.addEventListener('drop', (event) => {
+    if (!carriesCommand(event)) return;
+    event.preventDefault();
+    area.classList.remove('drop-target');
+    const commandId = Number(event.dataTransfer.getData(DRAG_MIME));
+    if (!Number.isInteger(commandId)) return;
+    runCommandById(commandId, event.ctrlKey || event.metaKey);
+  });
+  document.addEventListener('dragend', () => area.classList.remove('drop-target'));
 }
 
 function folderSelect(folders, selectedId = null, excludeId = null, noneLabel = 'Aucun dossier') {
@@ -1078,7 +1218,7 @@ function folderSelect(folders, selectedId = null, excludeId = null, noneLabel = 
   return select;
 }
 
-function openCommandModal(existing = null, presetFolderId = null) {
+function openCommandModal(existing = null) {
   const isEdit = Boolean(existing);
   const form = document.createElement('form');
   form.noValidate = true;
@@ -1094,7 +1234,7 @@ function openCommandModal(existing = null, presetFolderId = null) {
   descInput.rows = 2;
   descInput.value = existing?.description ?? '';
   descInput.placeholder = 'Optionnel';
-  const selectedFolder = existing?.folderId ?? presetFolderId ?? state.filter.folderId ?? null;
+  const selectedFolder = existing?.folderId ?? null;
   const folderSel = folderSelect(state.library.folders, selectedFolder);
   const tagsInput = textInput('text', existing ? existing.tags.join(', ') : '', 'réseau, docker, urgent');
   tagsInput.spellcheck = false;
@@ -1213,7 +1353,7 @@ async function deleteFolder(folder, after = null) {
   if (!ok) return;
   try {
     await invoke('delete_folder', { id: folder.id });
-    if (state.filter.folderId === folder.id) state.filter.folderId = null;
+    state.expandedFolders.delete(folder.id);
     await refreshLibrary();
     after?.();
     toast('Dossier supprimé', 'success');
@@ -1311,6 +1451,16 @@ function bindGlobalUi() {
   el('welcome-new-session').addEventListener('click', () => openSessionModal());
   el('btn-new-command').addEventListener('click', () => openCommandModal());
   el('btn-new-folder').addEventListener('click', () => openFolderModal());
+  el('btn-library-menu').addEventListener('click', (event) => {
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    showContextMenu(rect.left, rect.bottom + 4, [
+      {
+        label: `${state.settings.directExecute ? '✓ ' : ''}Exécution directe au clic`,
+        onClick: () => toggleDirectExecute(),
+      },
+    ]);
+  });
 
   el('filter-favorites').addEventListener('click', () => {
     state.filter.favoritesOnly = !state.filter.favoritesOnly;
@@ -1370,7 +1520,9 @@ function bindGlobalUi() {
 }
 
 async function boot() {
+  loadSettings();
   bindGlobalUi();
+  bindTerminalDropZone();
   try {
     await bindSshEvents();
   } catch (err) {
@@ -1378,6 +1530,7 @@ async function boot() {
   }
   await refreshSessions();
   await refreshLibrary();
+  updateInteractionHints();
 }
 
 boot();

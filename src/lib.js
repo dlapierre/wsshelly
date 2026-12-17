@@ -93,12 +93,81 @@ export function encodeBase64(text) {
 }
 
 /**
+ * Dossiers (et ancêtres) contenant au moins une des `commands` fournies.
+ * Utilisé quand un filtre est actif pour ne montrer que les dossiers utiles.
+ */
+export function visibleFolderIds(folders, commands) {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const visible = new Set();
+  for (const cmd of commands) {
+    let current = cmd.folderId != null ? byId.get(cmd.folderId) : null;
+    while (current && !visible.has(current.id)) {
+      visible.add(current.id);
+      current = current.parentId != null ? byId.get(current.parentId) : null;
+    }
+  }
+  return visible;
+}
+
+/**
+ * Vue plate de la bibliothèque : racine « Tous les dossiers », dossiers dépliables
+ * et commandes regroupées sous leur dossier. Un dossier replié masque ses commandes
+ * et ses sous-dossiers. Quand un filtre est actif, les dossiers sans commande
+ * correspondante sont masqués.
+ */
+export function buildLibraryView({
+  folders,
+  commands,
+  filterActive = false,
+  expandedFolders = new Set(),
+  rootExpanded = true,
+}) {
+  const tree = buildFolderTree(folders);
+  const byFolder = new Map();
+  for (const command of commands) {
+    const key = command.folderId ?? null;
+    if (!byFolder.has(key)) byFolder.set(key, []);
+    byFolder.get(key).push(command);
+  }
+  const visible = filterActive ? visibleFolderIds(folders, commands) : null;
+
+  const items = [{ type: 'root', expanded: Boolean(rootExpanded) }];
+  if (!rootExpanded) return items;
+
+  for (const command of byFolder.get(null) ?? []) {
+    items.push({ type: 'command', command, depth: 0 });
+  }
+
+  const visit = (nodes, depth) => {
+    for (const node of nodes) {
+      if (visible && !visible.has(node.id)) continue;
+      const childFolders = node.children.filter((child) => !visible || visible.has(child.id));
+      const expanded = expandedFolders.has(node.id);
+      items.push({
+        type: 'folder',
+        folder: node,
+        depth,
+        expanded,
+        hasChildren: childFolders.length > 0,
+      });
+      if (!expanded) continue;
+      for (const command of byFolder.get(node.id) ?? []) {
+        items.push({ type: 'command', command, depth: depth + 1 });
+      }
+      visit(node.children, depth + 1);
+    }
+  };
+  visit(tree, 0);
+  return items;
+}
+
+/**
  * Enchaîne ssh_connect avec les dialogues nécessaires :
  * mot de passe manquant, clé d'hôte inconnue.
  * Retourne `true` si la connexion est établie, `false` si l'utilisateur annule.
  * (Ne jamais renvoyer le résultat brut d'invoke : une commande Tauri `()` résout `null`.)
  */
-export async function connectFlow({ session, invoke, askPassword, confirmHostKey, cols, rows }) {
+export async function connectFlow({ session, invoke, askPassword, confirmHostKey, connectionId, cols, rows }) {
   let password = null;
   let remember = true;
   let acceptHostKey = false;
@@ -107,6 +176,7 @@ export async function connectFlow({ session, invoke, askPassword, confirmHostKey
   for (let step = 0; step < 6; step++) {
     try {
       await invoke('ssh_connect', {
+        connectionId,
         sessionId: session.id,
         acceptHostKey,
         password,

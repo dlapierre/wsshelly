@@ -15,11 +15,41 @@ test('les gestionnaires keydown des lignes ignorent les événements des boutons
 });
 
 test("la touche Espace déclenche aussi l'action d'une commande ciblée au clavier", () => {
-  const listStart = appJs.indexOf('function renderCommandList');
-  const idx = appJs.indexOf("li.addEventListener('keydown'", listStart);
-  assert.ok(listStart > 0 && idx > listStart, 'gestionnaire keydown de commande introuvable');
+  const itemStart = appJs.indexOf('function commandItem');
+  const idx = appJs.indexOf("li.addEventListener('keydown'", itemStart);
+  assert.ok(itemStart > 0 && idx > itemStart, 'gestionnaire keydown de commande introuvable');
   const block = appJs.slice(idx, idx + 700);
   assert.match(block, /event\.key === ' '/);
+});
+
+test('plusieurs consoles : onglets indexés par identifiant de connexion et bouton « Nouvelle console »', () => {
+  assert.match(appJs, /function nextConnectionId\(\)/);
+  assert.match(appJs, /async function connectSession\(session, \{ newConsole = false \} = \{\}\)/);
+  assert.match(appJs, /ICONS\.terminal, 'Nouvelle console sur cet hôte', \(event\) => \{ event\.stopPropagation\(\); connectSession\(session, \{ newConsole: true \}\); \}\)/);
+  assert.match(appJs, /invoke\('ssh_disconnect', \{ connectionId: id \}\)/);
+  assert.match(appJs, /invoke\('ssh_run', \{ connectionId: tab\.id, commandId, execute \}\)/);
+  assert.match(appJs, /state\.tabs\.get\(payload\.connectionId\)/);
+  assert.doesNotMatch(appJs, /sessionId: id/);
+});
+
+test('dossiers dépliables : clic sur un dossier = bascule déplier/replier, plus de filtre dossier', () => {
+  assert.match(appJs, /function toggleFolder\(folderId\)/);
+  assert.match(appJs, /state\.expandedFolders\.has\(folderId\)/);
+  assert.match(appJs, /nameBtn\.addEventListener\('click', \(\) => toggleFolder\(folder\.id\)\)/);
+  assert.match(appJs, /state\.rootExpanded = !state\.rootExpanded/);
+  assert.match(appJs, /buildLibraryView\(\{/);
+  assert.doesNotMatch(appJs, /state\.filter\.folderId/);
+});
+
+test("exécution directe désactivée par défaut, menu d'options et glisser-déposer", () => {
+  assert.match(appJs, /settings: \{ directExecute: false \}/);
+  assert.match(appJs, /state\.settings\.directExecute \? !ctrl : ctrl/);
+  assert.match(appJs, /el\('btn-library-menu'\)\.addEventListener/);
+  assert.match(appJs, /toggleDirectExecute/);
+  assert.match(appJs, /const DRAG_MIME = 'application\/x-wsshelly-command'/);
+  assert.match(appJs, /li\.draggable = true/);
+  assert.match(appJs, /area\.addEventListener\('drop'/);
+  assert.match(appJs, /runCommandById\(commandId, event\.ctrlKey \|\| event\.metaKey\)/);
 });
 
 test('connectSession transmet la taille réelle du terminal et resynchronise après connexion', () => {

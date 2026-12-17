@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { escapeHtml, errorMessage, buildFolderTree, folderOptions, parseTags, decodeBase64ToBytes, encodeBase64, connectFlow } from '../../src/lib.js';
+import { escapeHtml, errorMessage, buildFolderTree, folderOptions, parseTags, decodeBase64ToBytes, encodeBase64, connectFlow, visibleFolderIds, buildLibraryView } from '../../src/lib.js';
 
 test('escapeHtml neutralizes markup', () => {
   assert.equal(escapeHtml(`<img src=x onerror="alert('x')"> & 'q'`), '&lt;img src=x onerror=&quot;alert(&#39;x&#39;)&quot;&gt; &amp; &#39;q&#39;');
@@ -62,6 +62,7 @@ test('connectFlow resends typed password after unknown host key acceptance', asy
   const result = await connectFlow({
     session: { id: 7 },
     invoke,
+    connectionId: 'c1',
     cols: 100,
     rows: 30,
     askPassword: async (s) => { asked.push(s.id); return { password: 'pw', remember: true }; },
@@ -70,9 +71,9 @@ test('connectFlow resends typed password after unknown host key acceptance', asy
   assert.equal(result, true);
   assert.deepEqual(asked, [7]);
   assert.deepEqual(calls.map(c => c.args), [
-    { sessionId: 7, acceptHostKey: false, password: null, rememberPassword: true, cols: 100, rows: 30 },
-    { sessionId: 7, acceptHostKey: false, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
-    { sessionId: 7, acceptHostKey: true, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
+    { connectionId: 'c1', sessionId: 7, acceptHostKey: false, password: null, rememberPassword: true, cols: 100, rows: 30 },
+    { connectionId: 'c1', sessionId: 7, acceptHostKey: false, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
+    { connectionId: 'c1', sessionId: 7, acceptHostKey: true, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
   ]);
 });
 
@@ -83,11 +84,11 @@ test('connectFlow with stored password never asks for one', async () => {
     if (calls.length === 1) throw { code: 'host_key_unknown', detail: { fingerprint: 'SHA256:x', keyType: 'ssh-ed25519' } };
     return 'ok';
   };
-  const result = await connectFlow({ session: { id: 1 }, invoke, cols: 80, rows: 24, askPassword: async () => { throw new Error('ne doit pas être appelé'); }, confirmHostKey: async () => true });
+  const result = await connectFlow({ session: { id: 1 }, invoke, connectionId: 'c1', cols: 80, rows: 24, askPassword: async () => { throw new Error('ne doit pas être appelé'); }, confirmHostKey: async () => true });
   assert.equal(result, true);
   assert.deepEqual(calls, [
-    { sessionId: 1, acceptHostKey: false, password: null, rememberPassword: true, cols: 80, rows: 24 },
-    { sessionId: 1, acceptHostKey: true, password: null, rememberPassword: true, cols: 80, rows: 24 },
+    { connectionId: 'c1', sessionId: 1, acceptHostKey: false, password: null, rememberPassword: true, cols: 80, rows: 24 },
+    { connectionId: 'c1', sessionId: 1, acceptHostKey: true, password: null, rememberPassword: true, cols: 80, rows: 24 },
   ]);
 });
 
@@ -95,6 +96,7 @@ test('connectFlow returns false on cancel and throws on mismatch', async () => {
   let confirmCalled = false;
   const cancelled = await connectFlow({
     session: { id: 1 },
+    connectionId: 'c1',
     cols: 80,
     rows: 24,
     invoke: async () => { throw { code: 'password_required' }; },
@@ -106,6 +108,7 @@ test('connectFlow returns false on cancel and throws on mismatch', async () => {
   await assert.rejects(
     connectFlow({
       session: { id: 1 },
+      connectionId: 'c1',
       cols: 80,
       rows: 24,
       invoke: async () => { throw { code: 'host_key_mismatch', detail: { expected: 'a', got: 'b' } }; },
@@ -120,6 +123,7 @@ test('connectFlow returns false on cancel and throws on mismatch', async () => {
 test('connectFlow treats a null invoke result (Tauri unit success) as success', async () => {
   const result = await connectFlow({
     session: { id: 1 },
+    connectionId: 'c1',
     cols: 80,
     rows: 24,
     invoke: async () => null,
@@ -127,4 +131,61 @@ test('connectFlow treats a null invoke result (Tauri unit success) as success', 
     confirmHostKey: async () => true,
   });
   assert.equal(result, true);
+});
+
+const LIB_FOLDERS = [
+  { id: 1, name: 'Réseau', parentId: null },
+  { id: 2, name: 'DNS', parentId: 1 },
+  { id: 3, name: 'Docker', parentId: null },
+];
+const LIB_COMMANDS = [
+  { id: 10, title: 'Racine', folderId: null },
+  { id: 11, title: 'ip a', folderId: 1 },
+  { id: 12, title: 'dig', folderId: 2 },
+  { id: 13, title: 'docker ps', folderId: 3 },
+];
+const summarize = (items) => items.map((i) => (
+  i.type === 'command' ? `cmd:${i.command.title}@${i.depth}`
+    : i.type === 'folder' ? `folder:${i.folder.name}@${i.depth}${i.expanded ? '+' : '-'}${i.hasChildren ? '*' : ''}`
+      : `root${i.expanded ? '+' : '-'}`
+));
+
+test('visibleFolderIds returns folders and ancestors holding matching commands', () => {
+  assert.deepEqual([...visibleFolderIds(LIB_FOLDERS, [LIB_COMMANDS[2]])].sort(), [1, 2]);
+  assert.deepEqual([...visibleFolderIds(LIB_FOLDERS, [LIB_COMMANDS[0]])], []);
+});
+
+test('buildLibraryView: dossiers repliés par défaut, commandes sans dossier à la racine', () => {
+  const items = buildLibraryView({ folders: LIB_FOLDERS, commands: LIB_COMMANDS, expandedFolders: new Set(), rootExpanded: true });
+  assert.deepEqual(summarize(items), [
+    'root+', 'cmd:Racine@0', 'folder:Docker@0-', 'folder:Réseau@0-*',
+  ]);
+});
+
+test('buildLibraryView: déplier un dossier montre ses commandes puis ses sous-dossiers', () => {
+  const items = buildLibraryView({ folders: LIB_FOLDERS, commands: LIB_COMMANDS, expandedFolders: new Set([1]), rootExpanded: true });
+  assert.deepEqual(summarize(items), [
+    'root+', 'cmd:Racine@0', 'folder:Docker@0-', 'folder:Réseau@0+*', 'cmd:ip a@1', 'folder:DNS@1-',
+  ]);
+  const deeper = buildLibraryView({ folders: LIB_FOLDERS, commands: LIB_COMMANDS, expandedFolders: new Set([1, 2]), rootExpanded: true });
+  assert.deepEqual(summarize(deeper), [
+    'root+', 'cmd:Racine@0', 'folder:Docker@0-', 'folder:Réseau@0+*', 'cmd:ip a@1', 'folder:DNS@1+', 'cmd:dig@2',
+  ]);
+});
+
+test('buildLibraryView: replier un dossier ou la racine masque ses commandes', () => {
+  const reopened = buildLibraryView({ folders: LIB_FOLDERS, commands: LIB_COMMANDS, expandedFolders: new Set(), rootExpanded: true });
+  assert.ok(!summarize(reopened).some((s) => s.startsWith('cmd:ip a')));
+  const closedRoot = buildLibraryView({ folders: LIB_FOLDERS, commands: LIB_COMMANDS, expandedFolders: new Set([1, 2]), rootExpanded: false });
+  assert.deepEqual(summarize(closedRoot), ['root-']);
+});
+
+test('buildLibraryView: un filtre masque les dossiers sans commande correspondante', () => {
+  const matching = [LIB_COMMANDS[2]]; // dig dans Réseau/DNS
+  const items = buildLibraryView({ folders: LIB_FOLDERS, commands: matching, filterActive: true, expandedFolders: new Set([1, 2]), rootExpanded: true });
+  assert.deepEqual(summarize(items), [
+    'root+', 'folder:Réseau@0+*', 'folder:DNS@1+', 'cmd:dig@2',
+  ]);
+  const collapsed = buildLibraryView({ folders: LIB_FOLDERS, commands: matching, filterActive: true, expandedFolders: new Set(), rootExpanded: true });
+  assert.deepEqual(summarize(collapsed), ['root+', 'folder:Réseau@0-*']);
 });
