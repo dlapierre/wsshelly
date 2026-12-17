@@ -1,5 +1,8 @@
 import {
   errorMessage,
+  buildFolderTree,
+  folderOptions,
+  parseTags,
   decodeBase64ToBytes,
   encodeBase64,
   connectFlow,
@@ -10,9 +13,17 @@ const { listen } = window.__TAURI__.event;
 
 const SVG_ATTRS = 'viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 const ICONS = {
+  plus: `<svg ${SVG_ATTRS}><path d="M12 5v14M5 12h14"/></svg>`,
   edit: `<svg ${SVG_ATTRS}><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 7.5l3 3"/></svg>`,
   trash: `<svg ${SVG_ATTRS}><path d="M4 7h16M9 7V5h6v2M6 7l1 12h10l1-12"/><path d="M10 11v5M14 11v5"/></svg>`,
   close: `<svg ${SVG_ATTRS} width="12" height="12"><path d="M6 6l12 12M18 6L6 18"/></svg>`,
+  star: `<svg ${SVG_ATTRS}><path d="M12 4l2.4 5 5.6.8-4 3.9.9 5.5L12 16.6 7.1 19.2 8 13.7 4 9.8l5.6-.8z"/></svg>`,
+  starFilled: `<svg ${SVG_ATTRS} fill="currentColor"><path d="M12 4l2.4 5 5.6.8-4 3.9.9 5.5L12 16.6 7.1 19.2 8 13.7 4 9.8l5.6-.8z"/></svg>`,
+  insert: `<svg ${SVG_ATTRS}><path d="M20 5v6a3 3 0 0 1-3 3H5"/><path d="M9 10l-4 4 4 4"/></svg>`,
+  more: `<svg ${SVG_ATTRS}><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>`,
+  folder: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+  chevron: `<svg ${SVG_ATTRS} width="12" height="12"><path d="M6 9l6 6 6-6"/></svg>`,
+  layers: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>`,
 };
 
 const TERMINAL_THEME = {
@@ -739,26 +750,590 @@ async function bindSshEvents() {
   });
 }
 
-// ---------- Bibliothèque (remplie en Task 11) ----------
+// ---------- Bibliothèque ----------
 
-async function refreshLibrary() {}
+let searchTimer = null;
+
+function hasActiveFilters() {
+  const f = state.filter;
+  return Boolean(f.search.trim() || f.folderId !== null || f.tag !== null || f.favoritesOnly);
+}
+
+function resetFilters() {
+  state.filter = { search: '', folderId: null, tag: null, favoritesOnly: false };
+  el('command-search').value = '';
+}
+
+async function refreshLibrary() {
+  try {
+    state.library = await invoke('list_library', { filter: state.filter });
+  } catch (err) {
+    if (err?.code === 'folder_not_found') {
+      // Dossier supprimé entre-temps : on revient à « Tous les dossiers ».
+      state.filter.folderId = null;
+      try {
+        state.library = await invoke('list_library', { filter: state.filter });
+      } catch (retryErr) {
+        toast(errorMessage(retryErr), 'error');
+      }
+    } else {
+      toast(errorMessage(err), 'error');
+    }
+  }
+  renderLibrary();
+}
+
+function renderLibrary() {
+  el('filter-favorites').classList.toggle('active', state.filter.favoritesOnly);
+  el('filter-favorites').setAttribute('aria-pressed', String(state.filter.favoritesOnly));
+  el('btn-clear-filters').hidden = !hasActiveFilters();
+  renderTagFilters();
+  renderFolderTree();
+  renderCommandList();
+}
+
+function renderTagFilters() {
+  const wrap = el('tag-filters');
+  wrap.innerHTML = '';
+  for (const tag of state.library.tags) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `tag-chip${state.filter.tag === tag ? ' active' : ''}`;
+    chip.textContent = `#${tag}`;
+    chip.title = state.filter.tag === tag ? 'Retirer le filtre' : `Filtrer sur #${tag}`;
+    chip.addEventListener('click', () => {
+      state.filter.tag = state.filter.tag === tag ? null : tag;
+      refreshLibrary();
+    });
+    wrap.appendChild(chip);
+  }
+}
+
+function renderFolderTree() {
+  const tree = el('folder-tree');
+  tree.innerHTML = '';
+
+  const rootRow = document.createElement('div');
+  rootRow.className = `folder-row${state.filter.folderId === null ? ' selected' : ''}`;
+  const rootToggle = document.createElement('span');
+  rootToggle.className = 'folder-toggle leaf';
+  const rootBtn = document.createElement('button');
+  rootBtn.type = 'button';
+  rootBtn.className = 'folder-name';
+  rootBtn.innerHTML = ICONS.layers;
+  rootBtn.appendChild(document.createTextNode('Tous les dossiers'));
+  rootBtn.addEventListener('click', () => {
+    if (state.filter.folderId !== null) {
+      state.filter.folderId = null;
+      refreshLibrary();
+    }
+  });
+  rootRow.append(rootToggle, rootBtn);
+  tree.appendChild(rootRow);
+
+  const renderNodes = (nodes, depth) => {
+    for (const node of nodes) {
+      const row = document.createElement('div');
+      row.className = `folder-row${state.filter.folderId === node.id ? ' selected' : ''}`;
+      row.style.paddingLeft = `${depth * 14}px`;
+      row.dataset.folderId = String(node.id);
+
+      const hasChildren = node.children.length > 0;
+      const collapsed = state.collapsedFolders.has(node.id);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = `folder-toggle${hasChildren ? '' : ' leaf'}${collapsed ? ' collapsed' : ''}`;
+      toggle.innerHTML = ICONS.chevron;
+      toggle.title = collapsed ? 'Déplier' : 'Replier';
+      toggle.setAttribute('aria-label', collapsed ? `Déplier ${node.name}` : `Replier ${node.name}`);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      toggle.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (collapsed) state.collapsedFolders.delete(node.id);
+        else state.collapsedFolders.add(node.id);
+        renderFolderTree();
+      });
+
+      const nameBtn = document.createElement('button');
+      nameBtn.type = 'button';
+      nameBtn.className = 'folder-name';
+      nameBtn.innerHTML = ICONS.folder;
+      nameBtn.appendChild(document.createTextNode(node.name));
+      nameBtn.title = node.name;
+      nameBtn.addEventListener('click', () => {
+        state.filter.folderId = state.filter.folderId === node.id ? null : node.id;
+        refreshLibrary();
+      });
+
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
+      actions.append(
+        iconButton(ICONS.plus, 'Nouveau sous-dossier', (event) => { event.stopPropagation(); openFolderModal(null, node.id); }),
+        iconButton(ICONS.edit, 'Renommer ou déplacer', (event) => { event.stopPropagation(); openFolderModal(node); }),
+        iconButton(ICONS.trash, 'Supprimer le dossier', (event) => { event.stopPropagation(); deleteFolder(node); }, { danger: true }),
+      );
+
+      row.append(toggle, nameBtn, actions);
+      tree.appendChild(row);
+
+      if (hasChildren && !collapsed) renderNodes(node.children, depth + 1);
+    }
+  };
+  renderNodes(buildFolderTree(state.library.folders), 0);
+}
+
+function folderPathLabel(folderId) {
+  if (folderId == null) return '';
+  const byId = new Map(state.library.folders.map((f) => [f.id, f]));
+  const parts = [];
+  const seen = new Set();
+  let current = byId.get(folderId);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    parts.unshift(current.name);
+    current = current.parentId != null ? byId.get(current.parentId) : null;
+  }
+  return parts.join(' / ');
+}
+
+function renderCommandList() {
+  const list = el('command-list');
+  const empty = el('commands-empty');
+  list.innerHTML = '';
+  empty.innerHTML = '';
+  const commands = state.library.commands;
+
+  if (commands.length === 0) {
+    empty.hidden = false;
+    const message = document.createElement('span');
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'btn sm';
+    if (hasActiveFilters()) {
+      message.textContent = 'Aucune commande ne correspond à votre recherche.';
+      action.textContent = 'Effacer les filtres';
+      action.addEventListener('click', () => { resetFilters(); refreshLibrary(); });
+    } else {
+      message.textContent = "Aucune commande pour l'instant. Ajoutez vos commandes récurrentes pour les lancer d'un clic.";
+      action.textContent = 'Nouvelle commande';
+      action.classList.add('primary');
+      action.addEventListener('click', () => openCommandModal());
+    }
+    empty.append(message, document.createElement('br'), action);
+  } else {
+    empty.hidden = true;
+  }
+
+  for (const cmd of commands) {
+    const li = document.createElement('li');
+    li.className = 'command-item';
+    li.tabIndex = 0;
+    li.setAttribute('role', 'button');
+    const path = folderPathLabel(cmd.folderId);
+    li.title = `Clic : exécuter · Ctrl+clic : insérer${path ? ` · Dossier : ${path}` : ''}`;
+
+    const head = document.createElement('div');
+    head.className = 'command-head';
+    const title = document.createElement('span');
+    title.className = 'command-title';
+    title.textContent = cmd.title;
+    head.appendChild(title);
+
+    if (cmd.favorite) {
+      const flag = document.createElement('span');
+      flag.className = 'command-flag';
+      flag.title = 'Favori';
+      flag.innerHTML = ICONS.starFilled;
+      head.appendChild(flag);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'command-actions';
+    actions.append(
+      iconButton(
+        cmd.favorite ? ICONS.starFilled : ICONS.star,
+        cmd.favorite ? 'Retirer des favoris' : 'Ajouter aux favoris',
+        async (event) => {
+          event.stopPropagation();
+          try {
+            await invoke('set_favorite', { id: cmd.id, favorite: !cmd.favorite });
+            await refreshLibrary();
+          } catch (err) {
+            toast(errorMessage(err), 'error');
+          }
+        },
+        { extraClass: cmd.favorite ? 'on' : '' },
+      ),
+      iconButton(ICONS.insert, 'Insérer sans exécuter', (event) => {
+        event.stopPropagation();
+        runCommand(cmd, false);
+      }),
+      iconButton(ICONS.more, "Plus d'actions", (event) => {
+        event.stopPropagation();
+        const rect = event.currentTarget.getBoundingClientRect();
+        showCommandMenu(cmd, rect.left, rect.bottom + 4);
+      }),
+    );
+    head.appendChild(actions);
+    li.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'command-body';
+    body.textContent = cmd.body;
+    li.appendChild(body);
+
+    if (cmd.tags.length) {
+      const tags = document.createElement('div');
+      tags.className = 'command-tags';
+      for (const tag of cmd.tags) {
+        const chip = document.createElement('span');
+        chip.className = 'tag-chip';
+        chip.textContent = `#${tag}`;
+        tags.appendChild(chip);
+      }
+      li.appendChild(tags);
+    }
+
+    li.addEventListener('click', (event) => runCommand(cmd, !(event.ctrlKey || event.metaKey)));
+    li.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        runCommand(cmd, !(event.ctrlKey || event.metaKey));
+      }
+    });
+    li.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      showCommandMenu(cmd, event.clientX, event.clientY);
+    });
+
+    list.appendChild(li);
+  }
+}
+
+function showCommandMenu(cmd, x, y) {
+  showContextMenu(x, y, [
+    { label: 'Exécuter', onClick: () => runCommand(cmd, true) },
+    { label: 'Insérer sans exécuter', onClick: () => runCommand(cmd, false) },
+    { separator: true },
+    { label: 'Modifier', onClick: () => openCommandModal(cmd) },
+    { label: 'Dupliquer', onClick: () => duplicateCommand(cmd) },
+    { label: 'Déplacer vers…', onClick: () => moveCommand(cmd) },
+    { separator: true },
+    { label: 'Supprimer', danger: true, onClick: () => deleteCommand(cmd) },
+  ]);
+}
+
+async function runCommand(cmd, execute) {
+  const tab = state.activeId !== null ? state.tabs.get(state.activeId) : null;
+  if (!tab || tab.status !== 'connected') {
+    toast("Aucune session active : connectez-vous d'abord à une session.", 'warning');
+    return;
+  }
+  try {
+    await invoke('ssh_run', { sessionId: state.activeId, commandId: cmd.id, execute });
+    tab.term.focus();
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  }
+}
+
+function folderSelect(folders, selectedId = null, excludeId = null, noneLabel = 'Aucun dossier') {
+  const select = document.createElement('select');
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = noneLabel;
+  select.appendChild(none);
+  for (const opt of folderOptions(folders, excludeId)) {
+    const option = document.createElement('option');
+    option.value = String(opt.id);
+    option.textContent = `${'\u00A0\u00A0'.repeat(opt.depth)}${opt.label}`;
+    select.appendChild(option);
+  }
+  select.value = selectedId != null ? String(selectedId) : '';
+  return select;
+}
+
+function openCommandModal(existing = null, presetFolderId = null) {
+  const isEdit = Boolean(existing);
+  const form = document.createElement('form');
+  form.noValidate = true;
+
+  const titleInput = textInput('text', existing?.title ?? '', 'Voir les IP');
+  const bodyInput = document.createElement('textarea');
+  bodyInput.className = 'mono';
+  bodyInput.rows = 3;
+  bodyInput.value = existing?.body ?? '';
+  bodyInput.placeholder = 'ip -br a';
+  bodyInput.spellcheck = false;
+  const descInput = document.createElement('textarea');
+  descInput.rows = 2;
+  descInput.value = existing?.description ?? '';
+  descInput.placeholder = 'Optionnel';
+  const selectedFolder = existing?.folderId ?? presetFolderId ?? state.filter.folderId ?? null;
+  const folderSel = folderSelect(state.library.folders, selectedFolder);
+  const tagsInput = textInput('text', existing ? existing.tags.join(', ') : '', 'réseau, docker, urgent');
+  tagsInput.spellcheck = false;
+
+  form.append(
+    field('Titre', titleInput),
+    field('Commande', bodyInput, 'Une seule ligne. Utilisez ; ou && pour enchaîner.'),
+    field('Description', descInput),
+    field('Dossier', folderSel),
+    field('Tags', tagsInput, 'Séparés par des virgules ou des espaces.'),
+  );
+
+  const errorBox = document.createElement('div');
+  errorBox.className = 'form-error';
+  form.appendChild(errorBox);
+
+  const actions = [];
+  if (isEdit) {
+    actions.push({ label: 'Supprimer', kind: 'danger', onClick: () => deleteCommand(existing, () => modal.close()) });
+    actions.push({ spacer: true });
+  }
+  actions.push({ label: 'Annuler', kind: 'ghost', onClick: () => modal.close() });
+  actions.push({ label: 'Enregistrer', kind: 'primary', onClick: () => submit() });
+
+  const modal = openModal({ title: isEdit ? 'Modifier la commande' : 'Nouvelle commande', content: form, actions, wide: true });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submit();
+  });
+
+  async function submit() {
+    errorBox.textContent = '';
+    if (/[\r\n]/.test(bodyInput.value)) {
+      errorBox.textContent = 'La commande doit tenir sur une seule ligne.';
+      bodyInput.focus();
+      return;
+    }
+    const input = {
+      id: existing?.id ?? null,
+      title: titleInput.value,
+      body: bodyInput.value,
+      description: descInput.value,
+      folderId: folderSel.value ? Number(folderSel.value) : null,
+      tags: parseTags(tagsInput.value),
+    };
+    try {
+      await invoke('save_command', { input });
+      await refreshLibrary();
+      modal.close();
+      toast('Commande enregistrée', 'success');
+    } catch (err) {
+      errorBox.textContent = errorMessage(err);
+    }
+  }
+}
+
+function openFolderModal(existing = null, parentId = null) {
+  const isEdit = Boolean(existing);
+  const form = document.createElement('form');
+  form.noValidate = true;
+  const nameInput = textInput('text', existing?.name ?? '', 'Réseau');
+  form.appendChild(field('Nom', nameInput));
+
+  let parentSel = null;
+  if (isEdit) {
+    parentSel = folderSelect(state.library.folders, existing.parentId ?? null, existing.id, 'Racine');
+    form.appendChild(field('Dossier parent', parentSel));
+  }
+
+  const errorBox = document.createElement('div');
+  errorBox.className = 'form-error';
+  form.appendChild(errorBox);
+
+  const actions = [];
+  if (isEdit) {
+    actions.push({ label: 'Supprimer', kind: 'danger', onClick: () => deleteFolder(existing, () => modal.close()) });
+    actions.push({ spacer: true });
+  }
+  actions.push({ label: 'Annuler', kind: 'ghost', onClick: () => modal.close() });
+  actions.push({ label: 'Enregistrer', kind: 'primary', onClick: () => submit() });
+
+  const modal = openModal({
+    title: isEdit ? 'Modifier le dossier' : (parentId != null ? 'Nouveau sous-dossier' : 'Nouveau dossier'),
+    content: form,
+    actions,
+  });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submit();
+  });
+
+  async function submit() {
+    errorBox.textContent = '';
+    const folder = {
+      id: existing?.id ?? null,
+      name: nameInput.value,
+      parentId: isEdit ? (parentSel.value ? Number(parentSel.value) : null) : parentId,
+    };
+    try {
+      await invoke('save_folder', { folder });
+      await refreshLibrary();
+      modal.close();
+      toast('Dossier enregistré', 'success');
+    } catch (err) {
+      errorBox.textContent = errorMessage(err);
+    }
+  }
+}
+
+async function deleteFolder(folder, after = null) {
+  const ok = await confirmDialog({
+    title: 'Supprimer le dossier',
+    message: `Supprimer le dossier « ${folder.name} » ? Les commandes et sous-dossiers qu'il contient seront déplacés d'un niveau au-dessus.`,
+    confirmLabel: 'Supprimer',
+  });
+  if (!ok) return;
+  try {
+    await invoke('delete_folder', { id: folder.id });
+    if (state.filter.folderId === folder.id) state.filter.folderId = null;
+    await refreshLibrary();
+    after?.();
+    toast('Dossier supprimé', 'success');
+  } catch (err) {
+    toast(errorMessage(err), 'error', 6000);
+  }
+}
+
+async function deleteCommand(cmd, after = null) {
+  const ok = await confirmDialog({
+    title: 'Supprimer la commande',
+    message: `Supprimer définitivement la commande « ${cmd.title} » ?`,
+    confirmLabel: 'Supprimer',
+  });
+  if (!ok) return;
+  try {
+    await invoke('delete_command', { id: cmd.id });
+    await refreshLibrary();
+    after?.();
+    toast('Commande supprimée', 'success');
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  }
+}
+
+async function duplicateCommand(cmd) {
+  try {
+    await invoke('duplicate_command', { id: cmd.id });
+    await refreshLibrary();
+    toast('Commande dupliquée', 'success');
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  }
+}
+
+function moveCommand(cmd) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (!done) {
+        done = true;
+        resolve(value);
+      }
+    };
+
+    const form = document.createElement('form');
+    form.noValidate = true;
+    const select = folderSelect(state.library.folders, cmd.folderId ?? null, null, 'Aucun dossier (racine)');
+    form.appendChild(field('Dossier de destination', select));
+    const errorBox = document.createElement('div');
+    errorBox.className = 'form-error';
+    form.appendChild(errorBox);
+
+    const modal = openModal({
+      title: 'Déplacer vers…',
+      content: form,
+      onClose: () => finish(false),
+      actions: [
+        { label: 'Annuler', kind: 'ghost', onClick: () => { finish(false); modal.close(); } },
+        { label: 'Déplacer', kind: 'primary', onClick: () => submit() },
+      ],
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submit();
+    });
+
+    async function submit() {
+      try {
+        await invoke('save_command', {
+          input: {
+            id: cmd.id,
+            title: cmd.title,
+            body: cmd.body,
+            description: cmd.description,
+            folderId: select.value ? Number(select.value) : null,
+            tags: cmd.tags,
+          },
+        });
+        await refreshLibrary();
+        finish(true);
+        modal.close();
+        toast('Commande déplacée', 'success');
+      } catch (err) {
+        errorBox.textContent = errorMessage(err);
+      }
+    }
+  });
+}
 
 // ---------- Démarrage ----------
 
 function bindGlobalUi() {
   el('btn-new-session').addEventListener('click', () => openSessionModal());
   el('welcome-new-session').addEventListener('click', () => openSessionModal());
+  el('btn-new-command').addEventListener('click', () => openCommandModal());
+  el('btn-new-folder').addEventListener('click', () => openFolderModal());
+
+  el('filter-favorites').addEventListener('click', () => {
+    state.filter.favoritesOnly = !state.filter.favoritesOnly;
+    refreshLibrary();
+  });
+  el('btn-clear-filters').addEventListener('click', () => {
+    resetFilters();
+    refreshLibrary();
+  });
+  el('command-search').addEventListener('input', (event) => {
+    const value = event.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.filter.search = value;
+      refreshLibrary();
+    }, 120);
+  });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return;
-    if (!el('context-menu').hidden) {
-      hideContextMenu();
+    const ctrl = event.ctrlKey || event.metaKey;
+    const key = event.key.toLowerCase();
+    if (event.key === 'Escape') {
+      if (!el('context-menu').hidden) {
+        hideContextMenu();
+        return;
+      }
+      const top = modalStack[modalStack.length - 1];
+      if (top && top.dismissible) {
+        event.preventDefault();
+        top.close();
+      }
       return;
     }
-    const top = modalStack[modalStack.length - 1];
-    if (top && top.dismissible) {
+    if (ctrl && !event.shiftKey && key === 'f') {
       event.preventDefault();
-      top.close();
+      const input = el('command-search');
+      input.focus();
+      input.select();
+      return;
+    }
+    if (ctrl && event.shiftKey && key === 'n') {
+      event.preventDefault();
+      openCommandModal();
+      return;
+    }
+    if (ctrl && event.shiftKey && key === 's') {
+      event.preventDefault();
+      openSessionModal();
     }
   });
   document.addEventListener('mousedown', (event) => {

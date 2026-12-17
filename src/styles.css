@@ -409,9 +409,13 @@ input[type="checkbox"] {
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text-muted);
+  font-family: inherit;
   font-size: 10.5px;
   line-height: 1.5;
 }
+button.tag-chip { cursor: pointer; padding: 3px 9px; transition: background var(--speed) ease, color var(--speed) ease, border-color var(--speed) ease; }
+button.tag-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.tag-chip.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 
 .empty-hint {
   padding: 10px 16px 14px;

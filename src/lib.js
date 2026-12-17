@@ -37,7 +37,7 @@ export function buildFolderTree(folders) {
   const nodes = new Map(folders.map((f) => [f.id, { ...f, children: [] }]));
   const roots = [];
   for (const node of nodes.values()) {
-    const parent = node.parent_id != null ? nodes.get(node.parent_id) : undefined;
+    const parent = node.parentId != null ? nodes.get(node.parentId) : undefined;
     if (parent && parent !== node) parent.children.push(node);
     else roots.push(node);
   }

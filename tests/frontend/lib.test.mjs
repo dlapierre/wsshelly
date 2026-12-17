@@ -16,11 +16,11 @@ test('errorMessage maps codes to french messages', () => {
 
 test('buildFolderTree nests and sorts folders, orphans at root', () => {
   const tree = buildFolderTree([
-    { id: 3, name: 'Zeta', parent_id: 1 },
-    { id: 1, name: 'réseau', parent_id: null },
-    { id: 2, name: 'Docker', parent_id: null },
-    { id: 4, name: 'Orphelin', parent_id: 99 },
-    { id: 5, name: 'DNS', parent_id: 1 },
+    { id: 3, name: 'Zeta', parentId: 1 },
+    { id: 1, name: 'réseau', parentId: null },
+    { id: 2, name: 'Docker', parentId: null },
+    { id: 4, name: 'Orphelin', parentId: 99 },
+    { id: 5, name: 'DNS', parentId: 1 },
   ]);
   assert.deepEqual(tree.map(n => n.name), ['Docker', 'Orphelin', 'réseau']);
   assert.deepEqual(tree[2].children.map(n => n.name), ['DNS', 'Zeta']);
@@ -28,10 +28,10 @@ test('buildFolderTree nests and sorts folders, orphans at root', () => {
 
 test('folderOptions flattens with depth and excludes a subtree', () => {
   const folders = [
-    { id: 1, name: 'A', parent_id: null },
-    { id: 2, name: 'B', parent_id: 1 },
-    { id: 3, name: 'C', parent_id: 2 },
-    { id: 4, name: 'D', parent_id: null },
+    { id: 1, name: 'A', parentId: null },
+    { id: 2, name: 'B', parentId: 1 },
+    { id: 3, name: 'C', parentId: 2 },
+    { id: 4, name: 'D', parentId: null },
   ];
   assert.deepEqual(folderOptions(folders), [
     { id: 1, label: 'A', depth: 0 }, { id: 2, label: 'B', depth: 1 }, { id: 3, label: 'C', depth: 2 }, { id: 4, label: 'D', depth: 0 },
