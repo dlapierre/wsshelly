@@ -7,9 +7,9 @@ tags et favoris, exécutables d'un clic.
 
 ## Fonctionnalités
 
-- **Sessions** : créer, modifier, supprimer une session (nom, hôte, port 22 par défaut,
-  utilisateur, mot de passe, note). Plusieurs sessions ouvertes en parallèle dans des
-  onglets.
+- **Sessions** : créer, modifier, dupliquer, supprimer une session (nom, hôte, port 22
+  par défaut, utilisateur, mot de passe, note). Plusieurs sessions ouvertes en parallèle
+  dans des onglets.
 - **Terminal** : vrai terminal interactif (xterm.js) — couleurs, `sudo`, `vim`,
   redimensionnement automatique.
 - **Bibliothèque de commandes** :
@@ -32,6 +32,9 @@ tags et favoris, exécutables d'un clic.
   renvoyés à l'interface (seul un indicateur « mot de passe enregistré » l'est) et ne
   figurent ni dans les erreurs ni dans les journaux. Ils ne sont déchiffrés qu'au
   moment de la connexion, puis remis à zéro en mémoire (`zeroize`) autant que possible.
+  Un mot de passe saisi dans la boîte de dialogue n'est mémorisé qu'après une connexion
+  réussie (une faute de frappe ou une clé d'hôte refusée n'écrase pas le mot de passe
+  enregistré).
   - *Limite connue* : comme pour tout stockage DPAPI sans mot de passe maître, un
     programme s'exécutant sous votre session Windows ouverte peut déchiffrer ces
     secrets. DPAPI protège des autres comptes Windows et d'une copie du disque.
@@ -82,8 +85,8 @@ dans le `PATH` avec le repli MinGW).
 ## Tests
 
 ```powershell
-cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback (27 tests)
-cd ..; npm test                 # frontend : helpers purs (9 tests, node --test)
+cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH loopback (31 tests)
+cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (15 tests, node --test)
 ```
 
 Les tests SSH démarrent un vrai serveur russh en boucle locale (authentification par

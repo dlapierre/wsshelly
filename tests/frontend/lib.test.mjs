@@ -62,15 +62,17 @@ test('connectFlow resends typed password after unknown host key acceptance', asy
   const result = await connectFlow({
     session: { id: 7 },
     invoke,
+    cols: 100,
+    rows: 30,
     askPassword: async (s) => { asked.push(s.id); return { password: 'pw', remember: true }; },
     confirmHostKey: async (detail) => detail.fingerprint === 'SHA256:x',
   });
   assert.equal(result, 'ok');
   assert.deepEqual(asked, [7]);
   assert.deepEqual(calls.map(c => c.args), [
-    { sessionId: 7, acceptHostKey: false, password: null, rememberPassword: true },
-    { sessionId: 7, acceptHostKey: false, password: 'pw', rememberPassword: true },
-    { sessionId: 7, acceptHostKey: true, password: 'pw', rememberPassword: true },
+    { sessionId: 7, acceptHostKey: false, password: null, rememberPassword: true, cols: 100, rows: 30 },
+    { sessionId: 7, acceptHostKey: false, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
+    { sessionId: 7, acceptHostKey: true, password: 'pw', rememberPassword: true, cols: 100, rows: 30 },
   ]);
 });
 
@@ -81,11 +83,11 @@ test('connectFlow with stored password never asks for one', async () => {
     if (calls.length === 1) throw { code: 'host_key_unknown', detail: { fingerprint: 'SHA256:x', keyType: 'ssh-ed25519' } };
     return 'ok';
   };
-  const result = await connectFlow({ session: { id: 1 }, invoke, askPassword: async () => { throw new Error('ne doit pas être appelé'); }, confirmHostKey: async () => true });
+  const result = await connectFlow({ session: { id: 1 }, invoke, cols: 80, rows: 24, askPassword: async () => { throw new Error('ne doit pas être appelé'); }, confirmHostKey: async () => true });
   assert.equal(result, 'ok');
   assert.deepEqual(calls, [
-    { sessionId: 1, acceptHostKey: false, password: null, rememberPassword: true },
-    { sessionId: 1, acceptHostKey: true, password: null, rememberPassword: true },
+    { sessionId: 1, acceptHostKey: false, password: null, rememberPassword: true, cols: 80, rows: 24 },
+    { sessionId: 1, acceptHostKey: true, password: null, rememberPassword: true, cols: 80, rows: 24 },
   ]);
 });
 
@@ -93,6 +95,8 @@ test('connectFlow returns null on cancel and throws on mismatch', async () => {
   let confirmCalled = false;
   const cancelled = await connectFlow({
     session: { id: 1 },
+    cols: 80,
+    rows: 24,
     invoke: async () => { throw { code: 'password_required' }; },
     askPassword: async () => null,
     confirmHostKey: async () => { confirmCalled = true; return true; },
@@ -102,6 +106,8 @@ test('connectFlow returns null on cancel and throws on mismatch', async () => {
   await assert.rejects(
     connectFlow({
       session: { id: 1 },
+      cols: 80,
+      rows: 24,
       invoke: async () => { throw { code: 'host_key_mismatch', detail: { expected: 'a', got: 'b' } }; },
       askPassword: async () => null,
       confirmHostKey: async () => { confirmCalled = true; return true; },

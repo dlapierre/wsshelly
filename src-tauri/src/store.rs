@@ -269,6 +269,31 @@ pub fn save_session(conn: &Connection, input: SessionInput) -> Result<Session, A
     get_session(conn, id)
 }
 
+/// Duplique une session (nom suffixé « (copie) »), mot de passe chiffré compris.
+pub fn duplicate_session(conn: &Connection, id: i64) -> Result<Session, AppError> {
+    let source = get_session(conn, id)?;
+    let password_enc: Option<Vec<u8>> = conn.query_row(
+        "SELECT password_enc FROM sessions WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO sessions (name, host, port, username, password_enc, note, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            format!("{} (copie)", source.name),
+            source.host,
+            source.port,
+            source.username,
+            password_enc,
+            source.note,
+            now
+        ],
+    )?;
+    get_session(conn, conn.last_insert_rowid())
+}
+
 pub fn delete_session(conn: &Connection, id: i64) -> Result<(), AppError> {
     let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
     if changed == 0 {
@@ -418,5 +443,21 @@ mod tests {
         assert!(host_key(&conn, "10.0.0.5", 2222).unwrap().is_none());
         delete_host_key(&conn, "10.0.0.5", 22).unwrap();
         assert!(host_key(&conn, "10.0.0.5", 22).unwrap().is_none());
+    }
+
+    #[test]
+    fn duplicate_session_copies_fields_and_password() {
+        let conn = open_in_memory().unwrap();
+        let saved = save_session(&conn, input("web-1", PasswordChange::Set { value: "s3cret!".into() })).unwrap();
+        let copy = duplicate_session(&conn, saved.id).unwrap();
+        assert_ne!(copy.id, saved.id);
+        assert_eq!(copy.name, "web-1 (copie)");
+        assert_eq!(
+            (copy.host.as_str(), copy.port, copy.username.as_str(), copy.note.as_str(), copy.has_password),
+            ("10.0.0.5", 22, "david", "prod", true)
+        );
+        assert_eq!(session_secret(&conn, copy.id).unwrap().password.unwrap().as_str(), "s3cret!");
+        assert_eq!(list_sessions(&conn).unwrap().len(), 2);
+        assert!(matches!(duplicate_session(&conn, 999), Err(AppError::SessionNotFound)));
     }
 }

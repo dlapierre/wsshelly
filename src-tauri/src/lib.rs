@@ -42,11 +42,11 @@ fn lock_db(state: &AppState) -> MutexGuard<'_, rusqlite::Connection> {
 
 /// Mot de passe saisi prioritaire ; sinon celui stocké ; sinon erreur.
 fn choose_password(
-    typed: Option<String>,
+    typed: Option<Zeroizing<String>>,
     stored: Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, AppError> {
     if let Some(typed) = typed.filter(|p| !p.is_empty()) {
-        return Ok(Zeroizing::new(typed));
+        return Ok(typed);
     }
     stored.ok_or(AppError::PasswordRequired)
 }
@@ -59,6 +59,11 @@ fn list_sessions(state: State<AppState>) -> Result<Vec<store::Session>, AppError
 #[tauri::command]
 fn save_session(state: State<AppState>, input: store::SessionInput) -> Result<store::Session, AppError> {
     store::save_session(&lock_db(&state), input)
+}
+
+#[tauri::command]
+fn duplicate_session(state: State<AppState>, id: i64) -> Result<store::Session, AppError> {
+    store::duplicate_session(&lock_db(&state), id)
 }
 
 #[tauri::command]
@@ -75,31 +80,34 @@ fn forget_host_key(state: State<AppState>, session_id: SessionId) -> Result<(), 
     store::delete_host_key(&lock_db(&state), &host, port)
 }
 
-#[tauri::command]
-async fn ssh_connect(
-    state: State<'_, AppState>,
+struct ConnectRequest {
     session_id: SessionId,
     accept_host_key: bool,
     password: Option<String>,
     remember_password: bool,
     cols: u32,
     rows: u32,
+}
+
+/// Cœur de `ssh_connect`, testable sans runtime Tauri.
+/// Le mot de passe saisi n'est mémorisé qu'après une connexion réussie.
+async fn connect_session(
+    db: &Mutex<rusqlite::Connection>,
+    ssh: &SshManager,
+    events: UnboundedSender<SshEvent>,
+    request: ConnectRequest,
 ) -> Result<(), AppError> {
+    let ConnectRequest { session_id, accept_host_key, password, remember_password, cols, rows } = request;
     // Verrous de base toujours relâchés avant le moindre `.await`.
     let (secret, known) = {
-        let db = lock_db(&state);
-        let secret = store::session_secret(&db, session_id)?;
-        let known = store::host_key(&db, &secret.host, secret.port)?;
+        let conn = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let secret = store::session_secret(&conn, session_id)?;
+        let known = store::host_key(&conn, &secret.host, secret.port)?;
         (secret, known)
     };
-    let typed = password.filter(|p| !p.is_empty());
-    if let Some(value) = &typed {
-        if remember_password {
-            store::set_session_password(&lock_db(&state), session_id, value)?;
-        }
-    }
-    let chosen = choose_password(typed, secret.password)?;
-    let _ = state.ssh.disconnect(session_id);
+    let typed: Option<Zeroizing<String>> = password.filter(|p| !p.is_empty()).map(Zeroizing::new);
+    let chosen = choose_password(typed.clone(), secret.password)?;
+    let _ = ssh.disconnect(session_id);
     let params = ssh::ConnectParams {
         session_id,
         host: secret.host.clone(),
@@ -111,12 +119,41 @@ async fn ssh_connect(
         known,
         accept_host_key,
     };
-    let (conn, new_host_key) = ssh::connect(params, state.events.clone()).await?;
+    let (conn, new_host_key) = ssh::connect(params, events).await?;
     if let Some(key) = new_host_key {
-        store::save_host_key(&lock_db(&state), &secret.host, secret.port, &key)?;
+        let conn_db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        store::save_host_key(&conn_db, &secret.host, secret.port, &key)?;
     }
-    state.ssh.insert(conn);
+    if remember_password {
+        if let Some(value) = &typed {
+            let conn_db = db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(err) = store::set_session_password(&conn_db, session_id, value.as_str()) {
+                conn.close();
+                return Err(err);
+            }
+        }
+    }
+    ssh.insert(conn);
     Ok(())
+}
+
+#[tauri::command]
+async fn ssh_connect(
+    state: State<'_, AppState>,
+    session_id: SessionId,
+    accept_host_key: bool,
+    password: Option<String>,
+    remember_password: bool,
+    cols: u32,
+    rows: u32,
+) -> Result<(), AppError> {
+    connect_session(
+        &state.db,
+        &state.ssh,
+        state.events.clone(),
+        ConnectRequest { session_id, accept_host_key, password, remember_password, cols, rows },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -194,14 +231,19 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events_rx.recv().await {
                     match event {
-                        SshEvent::Data { session_id, data } => {
+                        SshEvent::Data { session_id, generation, data } => {
+                            if !bridge_ssh.is_current(session_id, generation) {
+                                continue;
+                            }
                             let _ = app_handle.emit(
                                 "ssh://data",
                                 SshDataPayload { session_id, data: BASE64.encode(data) },
                             );
                         }
-                        SshEvent::Closed { session_id, reason } => {
-                            bridge_ssh.remove(session_id);
+                        SshEvent::Closed { session_id, generation, reason } => {
+                            if !bridge_ssh.remove_if(session_id, generation) {
+                                continue;
+                            }
                             let _ = app_handle.emit(
                                 "ssh://closed",
                                 SshClosedPayload { session_id, reason },
@@ -216,6 +258,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_sessions,
             save_session,
+            duplicate_session,
             delete_session,
             forget_host_key,
             ssh_connect,
@@ -238,13 +281,112 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::test_server::start_test_server;
+    use crate::store::{self, PasswordChange, SessionInput};
+    use std::net::SocketAddr;
+
+    fn session_input(addr: SocketAddr, password: PasswordChange) -> SessionInput {
+        SessionInput {
+            id: None,
+            name: "web".into(),
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            username: "david".into(),
+            note: String::new(),
+            password,
+        }
+    }
 
     #[test]
     fn choose_password_prefers_typed_then_stored_else_requires() {
-        assert_eq!(choose_password(Some("saisi".into()), Some(Zeroizing::new("stocke".into()))).unwrap().as_str(), "saisi");
-        assert_eq!(choose_password(None, Some(Zeroizing::new("stocke".into()))).unwrap().as_str(), "stocke");
-        assert_eq!(choose_password(Some(String::new()), Some(Zeroizing::new("stocke".into()))).unwrap().as_str(), "stocke");
+        let z = |s: &str| Some(Zeroizing::new(s.to_string()));
+        assert_eq!(choose_password(z("saisi"), z("stocke")).unwrap().as_str(), "saisi");
+        assert_eq!(choose_password(None, z("stocke")).unwrap().as_str(), "stocke");
+        assert_eq!(choose_password(z(""), z("stocke")).unwrap().as_str(), "stocke");
         assert!(matches!(choose_password(None, None), Err(AppError::PasswordRequired)));
-        assert!(matches!(choose_password(Some(String::new()), None), Err(AppError::PasswordRequired)));
+        assert!(matches!(choose_password(z(""), None), Err(AppError::PasswordRequired)));
+    }
+
+    #[tokio::test]
+    async fn connect_session_does_not_overwrite_password_on_failure() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let db = Mutex::new(store::open_in_memory().unwrap());
+        let saved = {
+            let conn = db.lock().unwrap();
+            store::save_session(&conn, session_input(addr, PasswordChange::Set { value: "premier".into() })).unwrap()
+        };
+        let ssh = SshManager::new();
+        let (tx, _rx) = unbounded_channel();
+        let err = connect_session(
+            &db,
+            &ssh,
+            tx,
+            ConnectRequest {
+                session_id: saved.id,
+                accept_host_key: true,
+                password: Some("mauvais".into()),
+                remember_password: true,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::AuthFailed));
+        let conn = db.lock().unwrap();
+        assert_eq!(store::session_secret(&conn, saved.id).unwrap().password.unwrap().as_str(), "premier");
+        assert!(!ssh.is_connected(saved.id));
+    }
+
+    #[tokio::test]
+    async fn connect_session_persists_typed_password_only_after_success() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let db = Mutex::new(store::open_in_memory().unwrap());
+        let saved = {
+            let conn = db.lock().unwrap();
+            store::save_session(&conn, session_input(addr, PasswordChange::Keep)).unwrap()
+        };
+        let ssh = SshManager::new();
+        let (tx, _rx) = unbounded_channel();
+        connect_session(
+            &db,
+            &ssh,
+            tx,
+            ConnectRequest {
+                session_id: saved.id,
+                accept_host_key: true,
+                password: Some("s3cret".into()),
+                remember_password: true,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ssh.is_connected(saved.id));
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(store::session_secret(&conn, saved.id).unwrap().password.unwrap().as_str(), "s3cret");
+            assert!(store::host_key(&conn, "127.0.0.1", addr.port()).unwrap().is_some());
+        }
+        // Connexion suivante sans mot de passe saisi : utilise le secret mémorisé et la clé connue.
+        let (tx2, _rx2) = unbounded_channel();
+        connect_session(
+            &db,
+            &ssh,
+            tx2,
+            ConnectRequest {
+                session_id: saved.id,
+                accept_host_key: false,
+                password: None,
+                remember_password: false,
+                cols: 100,
+                rows: 30,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ssh.is_connected(saved.id));
+        ssh.disconnect(saved.id).unwrap();
     }
 }

@@ -96,7 +96,7 @@ export function encodeBase64(text) {
  * Enchaîne ssh_connect avec les dialogues nécessaires :
  * mot de passe manquant, clé d'hôte inconnue. Retourne null si l'utilisateur annule.
  */
-export async function connectFlow({ session, invoke, askPassword, confirmHostKey }) {
+export async function connectFlow({ session, invoke, askPassword, confirmHostKey, cols, rows }) {
   let password = null;
   let remember = true;
   let acceptHostKey = false;
@@ -109,6 +109,8 @@ export async function connectFlow({ session, invoke, askPassword, confirmHostKey
         acceptHostKey,
         password,
         rememberPassword: remember,
+        cols,
+        rows,
       });
     } catch (err) {
       if (err?.code === 'password_required' && !passwordAsked) {

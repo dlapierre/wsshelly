@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use russh::client::{self, Handle};
@@ -14,10 +15,15 @@ use crate::store::HostKey;
 pub type SessionId = i64;
 
 /// Événements émis par une session SSH vers la couche applicative.
+/// `generation` identifie la connexion : les événements d'une connexion remplacée
+/// (même `session_id`) sont ignorés par le pont.
 pub enum SshEvent {
-    Data { session_id: SessionId, data: Vec<u8> },
-    Closed { session_id: SessionId, reason: Option<String> },
+    Data { session_id: SessionId, generation: u64, data: Vec<u8> },
+    Closed { session_id: SessionId, generation: u64, reason: Option<String> },
 }
+
+/// Chaque nouvelle connexion SSH reçoit une génération unique, y compris pour un même onglet.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub struct ConnectParams {
     pub session_id: SessionId,
@@ -39,6 +45,7 @@ enum SshRequest {
 
 pub struct SshConnection {
     session_id: SessionId,
+    generation: u64,
     tx: UnboundedSender<SshRequest>,
     _task: JoinHandle<()>,
 }
@@ -46,6 +53,10 @@ pub struct SshConnection {
 impl SshConnection {
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn send_input(&self, data: Vec<u8>) -> Result<(), AppError> {
@@ -184,6 +195,7 @@ pub async fn connect(
 
     let (tx, mut rx) = unbounded_channel::<SshRequest>();
     let session_id = params.session_id;
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let task_events = events;
     let task = tokio::spawn(async move {
         loop {
@@ -205,17 +217,17 @@ pub async fn connect(
                 },
                 msg = channel.wait() => match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        let _ = task_events.send(SshEvent::Data { session_id, data: data.to_vec() });
+                        let _ = task_events.send(SshEvent::Data { session_id, generation, data: data.to_vec() });
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
             }
         }
-        let _ = task_events.send(SshEvent::Closed { session_id, reason: None });
+        let _ = task_events.send(SshEvent::Closed { session_id, generation, reason: None });
     });
 
-    Ok((SshConnection { session_id, tx, _task: task }, new_host_key))
+    Ok((SshConnection { session_id, generation, tx, _task: task }, new_host_key))
 }
 
 /// Envoie `body + "\r"` si `execute`, `body` seul sinon (insertion sans exécution).
@@ -246,8 +258,25 @@ impl SshManager {
         }
     }
 
-    pub fn remove(&self, id: SessionId) {
-        self.conns.lock().unwrap().remove(&id);
+    /// Retire la connexion `id` seulement si sa génération est encore `generation`.
+    /// Un `Closed` retardé d'une ancienne connexion ne peut donc pas retirer la nouvelle.
+    pub fn remove_if(&self, id: SessionId, generation: u64) -> bool {
+        let mut conns = self.conns.lock().unwrap();
+        if conns.get(&id).is_some_and(|conn| conn.generation == generation) {
+            conns.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Vrai si la connexion `generation` est toujours la connexion courante de `id`.
+    pub fn is_current(&self, id: SessionId, generation: u64) -> bool {
+        self.conns
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|conn| conn.generation == generation)
     }
 
     pub fn is_connected(&self, id: SessionId) -> bool {
@@ -280,10 +309,7 @@ impl SshManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::AppError;
-    use crate::store::HostKey;
+pub(crate) mod test_server {
     use russh::keys::{Algorithm, HashAlg, PrivateKey};
     use russh::server::{self, Auth, Msg as ServerMsg, Server as _, Session as ServerSession};
     use russh::{Channel, ChannelId, Pty};
@@ -291,9 +317,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use tokio::task::JoinHandle;
-    use zeroize::Zeroizing;
 
     #[derive(Clone)]
     struct TestServer {
@@ -383,7 +407,10 @@ mod tests {
         }
     }
 
-    async fn start_test_server(username: &str, password: &str) -> (SocketAddr, String, JoinHandle<()>) {
+    pub(crate) async fn start_test_server(
+        username: &str,
+        password: &str,
+    ) -> (SocketAddr, String, JoinHandle<()>) {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let fingerprint = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config {
@@ -400,6 +427,18 @@ mod tests {
         });
         (addr, fingerprint, task)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_server::start_test_server;
+    use super::*;
+    use crate::error::AppError;
+    use crate::store::HostKey;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+    use zeroize::Zeroizing;
 
     fn params(addr: SocketAddr, password: &str, known: Option<HostKey>, accept: bool) -> ConnectParams {
         ConnectParams {
@@ -576,5 +615,26 @@ mod tests {
         manager.send_input(id, b"echo ok\r".to_vec()).unwrap();
         assert_eq!(next_data(&mut rx, Duration::from_secs(2)).await.unwrap(), b"ran:echo ok\r\n$ ");
         assert!(matches!(manager.run_text(999, "ls", true), Err(AppError::NotConnected)));
+    }
+
+    #[tokio::test]
+    async fn stale_closed_generation_cannot_remove_new_connection() {
+        let (addr, _fp, _srv) = start_test_server("david", "s3cret").await;
+        let (res1, _rx1) = connect_test(addr, "s3cret", None, true).await;
+        let (conn1, _) = res1.unwrap();
+        let gen1 = conn1.generation();
+        let manager = SshManager::new();
+        manager.insert(conn1);
+        let (res2, _rx2) = connect_test(addr, "s3cret", None, true).await;
+        let (conn2, _) = res2.unwrap();
+        let gen2 = conn2.generation();
+        assert_ne!(gen1, gen2);
+        manager.insert(conn2);
+        assert!(!manager.remove_if(1, gen1), "un Closed d'une ancienne génération ne doit pas retirer la nouvelle connexion");
+        assert!(manager.is_connected(1));
+        assert!(manager.is_current(1, gen2));
+        assert!(!manager.is_current(1, gen1));
+        assert!(manager.remove_if(1, gen2));
+        assert!(!manager.is_connected(1));
     }
 }

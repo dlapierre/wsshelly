@@ -24,6 +24,7 @@ const ICONS = {
   folder: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
   chevron: `<svg ${SVG_ATTRS} width="12" height="12"><path d="M6 9l6 6 6-6"/></svg>`,
   layers: `<svg ${SVG_ATTRS} width="13" height="13"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>`,
+  copy: `<svg ${SVG_ATTRS}><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`,
 };
 
 const TERMINAL_THEME = {
@@ -303,12 +304,14 @@ function renderSessions() {
     actions.className = 'row-actions';
     actions.append(
       iconButton(ICONS.edit, 'Modifier la session', (event) => { event.stopPropagation(); openSessionModal(session); }),
+      iconButton(ICONS.copy, 'Dupliquer la session', (event) => { event.stopPropagation(); duplicateSession(session); }),
       iconButton(ICONS.trash, 'Supprimer la session', (event) => { event.stopPropagation(); deleteSession(session); }, { danger: true }),
     );
     li.appendChild(actions);
 
     li.addEventListener('click', () => connectSession(session));
     li.addEventListener('keydown', (event) => {
+      if (event.target !== event.currentTarget) return;
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         connectSession(session);
@@ -364,6 +367,7 @@ function openSessionModal(existing = null) {
   const actions = [];
   if (isEdit) {
     actions.push({ label: 'Supprimer', kind: 'danger', onClick: () => deleteSession(existing, () => modal.close()) });
+    actions.push({ label: 'Dupliquer', kind: 'ghost', onClick: () => duplicateSession(existing, () => modal.close()) });
     actions.push({ label: "Oublier la clé d'hôte", kind: 'ghost', onClick: () => forgetHostKey(existing, errorBox) });
     actions.push({ spacer: true });
   }
@@ -416,6 +420,17 @@ async function forgetHostKey(session, errorBox) {
     toast("Clé d'hôte oubliée. Elle sera redemandée à la prochaine connexion.", 'success');
   } catch (err) {
     errorBox.textContent = errorMessage(err);
+  }
+}
+
+async function duplicateSession(session, after = null) {
+  try {
+    await invoke('duplicate_session', { id: session.id });
+    await refreshSessions();
+    after?.();
+    toast('Session dupliquée', 'success');
+  } catch (err) {
+    toast(errorMessage(err), 'error');
   }
 }
 
@@ -651,10 +666,17 @@ async function connectSession(session) {
   observer.observe(host);
   tab.observer = observer;
 
+  // Attendre le premier rendu visible pour que fit() mesure le panneau réel
+  // et que le PTY initial ait la bonne taille (pas 80×24 par défaut).
+  await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  try { fit.fit(); } catch { /* panneau non mesurable */ }
+
   try {
     const result = await connectFlow({
       session,
       invoke,
+      cols: term.cols,
+      rows: term.rows,
       askPassword: (target) => askPassword(target),
       confirmHostKey: (detail) => confirmHostKey(session, detail),
     });
@@ -667,6 +689,8 @@ async function connectSession(session) {
       return;
     }
     tab.status = 'connected';
+    try { fit.fit(); } catch { /* panneau non mesurable */ }
+    invoke('ssh_resize', { sessionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
     renderTabs();
     renderSessions();
     updateStatus();
@@ -996,7 +1020,8 @@ function renderCommandList() {
 
     li.addEventListener('click', (event) => runCommand(cmd, !(event.ctrlKey || event.metaKey)));
     li.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
+      if (event.target !== event.currentTarget) return;
+      if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         runCommand(cmd, !(event.ctrlKey || event.metaKey));
       }
