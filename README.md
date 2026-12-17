@@ -12,6 +12,7 @@ ressource distante.
 
 - [Fonctionnalités](#fonctionnalités)
 - [Sécurité](#sécurité)
+- [Téléchargement (release GitHub)](#téléchargement-release-github)
 - [Prérequis de build](#prérequis-de-build)
 - [Build et lancement](#build-et-lancement)
 - [Tests](#tests)
@@ -69,6 +70,47 @@ ressource distante.
 - **Données locales** : `%APPDATA%\WSShelly\wsshelly.db` (SQLite), protégé par les
   ACL de votre profil Windows. Aucune télémétrie ; seul réseau : les connexions SSH
   que vous demandez.
+
+## Téléchargement (release GitHub)
+
+Les versions prêtes à l'emploi sont publiées sur la page
+[Releases](https://github.com/dlapierre/wsshelly/releases) :
+
+- **`wsshelly.exe`** — exécutable Windows 10/11 x64 **autonome** (13,9 Mo, aucune DLL ni
+  installation requise depuis la v0.1.1) : téléchargez-le et lancez-le.
+- `wsshelly.exe.sha256` — empreinte SHA-256 pour vérifier le téléchargement :
+  `Get-FileHash .\wsshelly.exe -Algorithm SHA256`.
+
+Prérequis : Windows 10/11 x64 avec le WebView2 Runtime (présent par défaut sur
+Windows 11 et Windows 10 à jour ; sinon installez-le depuis le site Microsoft).
+
+### Avertissement Windows « application non fiable » (SmartScreen)
+
+L'exécutable n'est **pas signé numériquement** (un certificat de signature de code
+Authenticode est payant). Sur un PC où le fichier vient d'être téléchargé, SmartScreen
+affiche donc « Windows a protégé votre ordinateur » au premier lancement. C'est un
+avertissement de réputation, pas un virus détecté.
+
+Pour lancer l'application :
+
+- cliquez sur **Informations complémentaires** puis **Exécuter quand même** ; ou
+- retirez la marque « téléchargé depuis Internet » du fichier : clic droit →
+  **Propriétés** → cochez **Débloquer** → OK, ou en PowerShell
+  `Unblock-File .\wsshelly.exe` (SmartScreen ne redemande plus pour ce fichier).
+
+Pour supprimer l'avertissement à la source pour tous les utilisateurs, il faut signer
+l'exécutable avec un certificat de signature de code reconnu (certificat OV/EV ou
+service de signature de code dans le cloud, par exemple Azure Trusted Signing), puis
+publier l'exécutable signé.
+
+### Si vous compilez vous-même avec MinGW (repli sans Visual Studio)
+
+Les exécutables compilés avec la chaîne GNU/MinGW lient `WebView2Loader.dll`
+dynamiquement : il faut copier `WebView2Loader.dll` (produit dans
+`src-tauri/target/release/`) **dans le même dossier** que `wsshelly.exe`, sinon
+Windows affiche « Impossible d'exécuter le code, car WebView2Loader.dll est
+introuvable ». Les versions officielles publiées ici sont compilées avec MSVC et
+n'ont pas ce problème.
 
 ## Prérequis de build
 
@@ -200,7 +242,10 @@ décisions) sont dans [`docs/superpowers/`](docs/superpowers/).
 
 - **`link.exe not found` / erreur de liaison avec la toolchain MSVC** : installez
   Visual Studio Build Tools avec la charge de travail C++ (voir Prérequis), ou passez
-  au repli MinGW ci-dessous.
+  au repli MinGW ci-dessous. Les versions publiées officiellement sont compilées avec
+  MSVC (WebView2Loader lié statiquement, exe autonome) ; la chaîne MSVC exige aussi
+  que `russh` utilise le backend crypto `ring` (déjà configuré dans `Cargo.toml`,
+  `aws-lc-rs` ayant besoin de NASM sous MSVC).
 - **Repli MinGW-w64 (sans droits admin)** :
   1. téléchargez une archive winlibs MinGW-w64 x86_64 UCRT et extrayez-la (par ex.
      dans `%LOCALAPPDATA%\wsshelly-tools\mingw64`) ;
@@ -223,8 +268,13 @@ décisions) sont dans [`docs/superpowers/`](docs/superpowers/).
   (ld GNU échoue sur la cdylib du gabarit Tauri, inutile pour une application bureau).
   Un avertissement d'édition de liens `.rsrc merge failure` peut apparaître pendant
   les tests : sans conséquence.
+- **« Impossible d'exécuter le code, car WebView2Loader.dll est introuvable »** :
+  l'exécutable utilisé a été compilé avec MinGW et `WebView2Loader.dll` n'est pas dans
+  son dossier (voir [la note MinGW](#si-vous-compilez-vous-même-avec-mingw-repli-sans-visual-studio)).
+  Téléchargez la version officielle de la release (compilée avec MSVC, autonome).
 - **La fenêtre s'ouvre mais reste blanche** : vérifiez que le WebView2 Runtime est
-  installé (il l'est par défaut sur Windows 11).
+  installé (il l'est par défaut sur Windows 11 ; sinon installez-le depuis le site
+  Microsoft).
 - **« Authentification refusée par le serveur »** : le mot de passe enregistré n'est
   pas le bon ; modifiez la session pour saisir le bon mot de passe (ou cochez
   « Supprimer le mot de passe enregistré » pour qu'il soit redemandé).
