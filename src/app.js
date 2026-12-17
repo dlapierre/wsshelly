@@ -1,1 +1,783 @@
-// Logique de l'interface : écrite en Tasks 10 et 11.
+import {
+  errorMessage,
+  decodeBase64ToBytes,
+  encodeBase64,
+  connectFlow,
+} from './lib.js';
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const SVG_ATTRS = 'viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+const ICONS = {
+  edit: `<svg ${SVG_ATTRS}><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 7.5l3 3"/></svg>`,
+  trash: `<svg ${SVG_ATTRS}><path d="M4 7h16M9 7V5h6v2M6 7l1 12h10l1-12"/><path d="M10 11v5M14 11v5"/></svg>`,
+  close: `<svg ${SVG_ATTRS} width="12" height="12"><path d="M6 6l12 12M18 6L6 18"/></svg>`,
+};
+
+const TERMINAL_THEME = {
+  background: '#0E1013',
+  foreground: '#E8EAED',
+  cursor: '#6EE7B7',
+  cursorAccent: '#0E1013',
+  selectionBackground: 'rgba(110, 231, 183, 0.25)',
+  black: '#0E1013',
+  red: '#F87171',
+  green: '#6EE7B7',
+  yellow: '#FBBF24',
+  blue: '#7AA2F7',
+  magenta: '#C4A7F7',
+  cyan: '#7DD3FC',
+  white: '#E8EAED',
+  brightBlack: '#5F6672',
+  brightRed: '#FCA5A5',
+  brightGreen: '#86EFC4',
+  brightYellow: '#FDE68A',
+  brightBlue: '#93B4F8',
+  brightMagenta: '#D8C0FA',
+  brightCyan: '#A5E3FD',
+  brightWhite: '#FFFFFF',
+};
+
+const state = {
+  sessions: [],
+  library: { folders: [], commands: [], tags: [] },
+  filter: { search: '', folderId: null, tag: null, favoritesOnly: false },
+  tabs: new Map(), // sessionId -> { session, term, fit, el, status, observer }
+  activeId: null,
+  collapsedFolders: new Set(),
+};
+
+const el = (id) => document.getElementById(id);
+
+// ---------- Toasts ----------
+
+function toast(message, kind = 'info', duration = 3500) {
+  const node = document.createElement('div');
+  node.className = `toast ${kind}`;
+  node.textContent = message;
+  el('toast-root').appendChild(node);
+  setTimeout(() => {
+    node.classList.add('leaving');
+    setTimeout(() => node.remove(), 180);
+  }, duration);
+}
+
+// ---------- Modales ----------
+
+const modalStack = [];
+
+function openModal({ title, content = null, actions = [], dismissible = true, wide = false, onClose = null }) {
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  const modal = document.createElement('div');
+  modal.className = `modal${wide ? ' wide' : ''}`;
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  modal.appendChild(heading);
+
+  if (typeof content === 'string') {
+    const desc = document.createElement('p');
+    desc.className = 'modal-desc';
+    desc.textContent = content;
+    modal.appendChild(desc);
+  } else if (content instanceof Node) {
+    modal.appendChild(content);
+  }
+
+  let closed = false;
+  let primaryButton = null;
+  if (actions.length) {
+    const footer = document.createElement('div');
+    footer.className = 'modal-actions';
+    for (const action of actions) {
+      if (action.spacer) {
+        const spacer = document.createElement('span');
+        spacer.className = 'spacer';
+        footer.appendChild(spacer);
+        continue;
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      const kindClass = action.kind === 'primary' ? 'primary'
+        : action.kind === 'danger' ? 'danger'
+        : action.kind === 'danger-solid' ? 'danger solid'
+        : action.kind === 'ghost' ? 'ghost' : '';
+      button.className = `btn ${kindClass}`.trim();
+      button.textContent = action.label;
+      button.addEventListener('click', () => action.onClick?.({ close }));
+      if (action.kind === 'primary') primaryButton = button;
+      footer.appendChild(button);
+    }
+    modal.appendChild(footer);
+  }
+
+  backdrop.appendChild(modal);
+  const previousFocus = document.activeElement;
+  const entry = { close, dismissible };
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    const index = modalStack.indexOf(entry);
+    if (index >= 0) modalStack.splice(index, 1);
+    backdrop.remove();
+    if (previousFocus instanceof HTMLElement && document.contains(previousFocus)) {
+      previousFocus.focus();
+    }
+    onClose?.();
+  }
+
+  modalStack.push(entry);
+  backdrop.addEventListener('mousedown', (event) => {
+    if (event.target === backdrop && dismissible) close();
+  });
+  el('modal-root').appendChild(backdrop);
+
+  requestAnimationFrame(() => {
+    const target = modal.querySelector('input:not([type="checkbox"]):not([disabled]), textarea, select') || primaryButton || modal.querySelector('button');
+    if (target instanceof HTMLElement) {
+      target.focus();
+      if (target instanceof HTMLInputElement && target.type !== 'checkbox') target.select();
+    }
+  });
+
+  return { close, el: modal };
+}
+
+function confirmDialog({ title, message, confirmLabel = 'Confirmer', danger = true }) {
+  return new Promise((resolve) => {
+    let decided = false;
+    const finish = (value) => {
+      if (!decided) {
+        decided = true;
+        resolve(value);
+      }
+    };
+    const modal = openModal({
+      title,
+      content: message,
+      onClose: () => finish(false),
+      actions: [
+        { label: 'Annuler', kind: 'ghost', onClick: () => { finish(false); modal.close(); } },
+        { label: confirmLabel, kind: danger ? 'danger-solid' : 'primary', onClick: () => { finish(true); modal.close(); } },
+      ],
+    });
+  });
+}
+
+// ---------- Menu contextuel ----------
+
+function hideContextMenu() {
+  el('context-menu').hidden = true;
+}
+
+function showContextMenu(x, y, items) {
+  const menu = el('context-menu');
+  menu.innerHTML = '';
+  for (const item of items) {
+    if (item.separator) {
+      const sep = document.createElement('div');
+      sep.className = 'context-sep';
+      menu.appendChild(sep);
+      continue;
+    }
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `context-item${item.danger ? ' danger' : ''}`;
+    button.textContent = item.label;
+    button.addEventListener('click', () => {
+      hideContextMenu();
+      item.onClick();
+    });
+    menu.appendChild(button);
+  }
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  menu.querySelector('button')?.focus();
+}
+
+// ---------- Aides de formulaire ----------
+
+function textInput(type, value = '', placeholder = '') {
+  const input = document.createElement('input');
+  input.type = type;
+  input.value = value;
+  input.placeholder = placeholder;
+  if (type === 'number') input.inputMode = 'numeric';
+  return input;
+}
+
+let fieldSeq = 0;
+function field(labelText, input, hint = null) {
+  const row = document.createElement('div');
+  row.className = 'form-row';
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  input.id = `field-${++fieldSeq}`;
+  label.htmlFor = input.id;
+  row.append(label, input);
+  if (hint) {
+    const note = document.createElement('span');
+    note.className = 'form-hint';
+    note.textContent = hint;
+    row.appendChild(note);
+  }
+  return row;
+}
+
+function iconButton(svg, label, onClick, { danger = false, extraClass = '' } = {}) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `icon-btn sm${danger ? ' danger' : ''}${extraClass ? ` ${extraClass}` : ''}`;
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.innerHTML = svg; // constantes SVG statiques uniquement
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+// ---------- Sessions ----------
+
+async function refreshSessions() {
+  try {
+    state.sessions = await invoke('list_sessions');
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  }
+  renderSessions();
+}
+
+function dotClassForStatus(status) {
+  if (status === 'connected') return ' connected';
+  if (status === 'connecting') return ' connecting';
+  if (status === 'closed' || status === 'closing') return ' closed';
+  return '';
+}
+
+function renderSessions() {
+  const list = el('session-list');
+  list.innerHTML = '';
+  el('sessions-empty').hidden = state.sessions.length > 0;
+
+  for (const session of state.sessions) {
+    const tab = state.tabs.get(session.id);
+    const li = document.createElement('li');
+    li.className = `session-item${state.activeId === session.id ? ' active' : ''}`;
+    li.tabIndex = 0;
+    li.setAttribute('role', 'button');
+    li.title = `${session.name} — ${session.username}@${session.host}:${session.port}`;
+
+    const dot = document.createElement('span');
+    dot.className = `dot${dotClassForStatus(tab?.status)}`;
+    li.appendChild(dot);
+
+    const main = document.createElement('div');
+    main.className = 'session-main';
+    const name = document.createElement('div');
+    name.className = 'session-name';
+    name.textContent = session.name;
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    meta.textContent = `${session.username}@${session.host}:${session.port}`;
+    main.append(name, meta);
+    li.appendChild(main);
+
+    const actions = document.createElement('div');
+    actions.className = 'row-actions';
+    actions.append(
+      iconButton(ICONS.edit, 'Modifier la session', (event) => { event.stopPropagation(); openSessionModal(session); }),
+      iconButton(ICONS.trash, 'Supprimer la session', (event) => { event.stopPropagation(); deleteSession(session); }, { danger: true }),
+    );
+    li.appendChild(actions);
+
+    li.addEventListener('click', () => connectSession(session));
+    li.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        connectSession(session);
+      }
+    });
+    list.appendChild(li);
+  }
+}
+
+function openSessionModal(existing = null) {
+  const isEdit = Boolean(existing);
+  const form = document.createElement('form');
+  form.noValidate = true;
+
+  const nameInput = textInput('text', existing?.name ?? '', 'prod-web-1');
+  const hostInput = textInput('text', existing?.host ?? '', '10.0.0.5 ou vm.example.fr');
+  const portInput = textInput('number', existing?.port ?? 22, '22');
+  portInput.min = '1';
+  portInput.max = '65535';
+  const userInput = textInput('text', existing?.username ?? '', 'david');
+  const pwdInput = textInput('password', '', isEdit ? 'Inchangé (laisser vide)' : 'Optionnel');
+  pwdInput.autocomplete = 'new-password';
+  const noteInput = document.createElement('textarea');
+  noteInput.rows = 2;
+  noteInput.value = existing?.note ?? '';
+  noteInput.placeholder = 'Optionnel';
+
+  const grid = document.createElement('div');
+  grid.className = 'form-grid';
+  grid.append(field('Hôte', hostInput), field('Port', portInput));
+  form.append(
+    field('Nom', nameInput),
+    grid,
+    field('Utilisateur', userInput),
+    field('Mot de passe', pwdInput),
+    field('Note', noteInput),
+  );
+
+  let removePwd = null;
+  if (isEdit && existing.hasPassword) {
+    const check = document.createElement('label');
+    check.className = 'form-check';
+    removePwd = document.createElement('input');
+    removePwd.type = 'checkbox';
+    check.append(removePwd, document.createTextNode('Supprimer le mot de passe enregistré'));
+    form.appendChild(check);
+  }
+
+  const errorBox = document.createElement('div');
+  errorBox.className = 'form-error';
+  form.appendChild(errorBox);
+
+  const actions = [];
+  if (isEdit) {
+    actions.push({ label: 'Supprimer', kind: 'danger', onClick: () => deleteSession(existing, () => modal.close()) });
+    actions.push({ label: "Oublier la clé d'hôte", kind: 'ghost', onClick: () => forgetHostKey(existing, errorBox) });
+    actions.push({ spacer: true });
+  }
+  actions.push({ label: 'Annuler', kind: 'ghost', onClick: () => modal.close() });
+  actions.push({ label: 'Enregistrer', kind: 'primary', onClick: () => submit() });
+
+  const modal = openModal({ title: isEdit ? 'Modifier la session' : 'Nouvelle session', content: form, actions });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submit();
+  });
+
+  async function submit() {
+    errorBox.textContent = '';
+    const port = Number(portInput.value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errorBox.textContent = 'Le port doit être compris entre 1 et 65535';
+      portInput.focus();
+      return;
+    }
+    let password;
+    if (removePwd?.checked) password = { action: 'clear' };
+    else if (pwdInput.value) password = { action: 'set', value: pwdInput.value };
+    else password = { action: 'keep' };
+
+    const input = {
+      id: existing?.id ?? null,
+      name: nameInput.value,
+      host: hostInput.value,
+      port,
+      username: userInput.value,
+      note: noteInput.value,
+      password,
+    };
+    try {
+      await invoke('save_session', { input });
+      await refreshSessions();
+      modal.close();
+      toast('Session enregistrée', 'success');
+    } catch (err) {
+      errorBox.textContent = errorMessage(err);
+    }
+  }
+}
+
+async function forgetHostKey(session, errorBox) {
+  try {
+    await invoke('forget_host_key', { sessionId: session.id });
+    errorBox.textContent = '';
+    toast("Clé d'hôte oubliée. Elle sera redemandée à la prochaine connexion.", 'success');
+  } catch (err) {
+    errorBox.textContent = errorMessage(err);
+  }
+}
+
+async function deleteSession(session, after = null) {
+  const ok = await confirmDialog({
+    title: 'Supprimer la session',
+    message: `Supprimer définitivement la session « ${session.name} » ? Le mot de passe enregistré sera effacé.`,
+    confirmLabel: 'Supprimer',
+  });
+  if (!ok) return;
+  try {
+    if (state.tabs.has(session.id)) disposeTab(session.id);
+    await invoke('delete_session', { id: session.id });
+    await refreshSessions();
+    after?.();
+    toast('Session supprimée', 'success');
+  } catch (err) {
+    toast(errorMessage(err), 'error');
+  }
+}
+
+// ---------- Dialogues de connexion ----------
+
+function askPassword(session) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (!done) {
+        done = true;
+        resolve(value);
+      }
+    };
+
+    const form = document.createElement('form');
+    form.noValidate = true;
+    const pwdInput = textInput('password', '', 'Mot de passe');
+    pwdInput.autocomplete = 'off';
+    form.appendChild(field(`Mot de passe pour ${session.name}`, pwdInput));
+
+    const rememberLabel = document.createElement('label');
+    rememberLabel.className = 'form-check';
+    const remember = document.createElement('input');
+    remember.type = 'checkbox';
+    remember.checked = true;
+    rememberLabel.append(remember, document.createTextNode('Enregistrer le mot de passe'));
+    form.appendChild(rememberLabel);
+
+    const errorBox = document.createElement('div');
+    errorBox.className = 'form-error';
+    form.appendChild(errorBox);
+
+    const modal = openModal({
+      title: 'Mot de passe requis',
+      content: form,
+      onClose: () => finish(null),
+      actions: [
+        { label: 'Annuler', kind: 'ghost', onClick: () => { finish(null); modal.close(); } },
+        { label: 'Se connecter', kind: 'primary', onClick: () => submit() },
+      ],
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submit();
+    });
+
+    function submit() {
+      if (!pwdInput.value) {
+        errorBox.textContent = 'Saisissez le mot de passe.';
+        pwdInput.focus();
+        return;
+      }
+      finish({ password: pwdInput.value, remember: remember.checked });
+      modal.close();
+    }
+  });
+}
+
+function confirmHostKey(session, detail) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => {
+      if (!done) {
+        done = true;
+        resolve(value);
+      }
+    };
+
+    const body = document.createElement('div');
+    const desc = document.createElement('p');
+    desc.className = 'modal-desc';
+    desc.textContent = `Première connexion à ${session.host}:${session.port}. Vérifiez l'empreinte auprès d'une source de confiance avant d'accepter.`;
+    const fingerprint = document.createElement('div');
+    fingerprint.className = 'fingerprint';
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = `Clé ${detail.keyType}`;
+    fingerprint.append(label, document.createTextNode(detail.fingerprint));
+    body.append(desc, fingerprint);
+
+    const modal = openModal({
+      title: "Nouvelle clé d'hôte",
+      content: body,
+      onClose: () => finish(false),
+      actions: [
+        { label: 'Annuler', kind: 'ghost', onClick: () => { finish(false); modal.close(); } },
+        { label: 'Accepter et mémoriser', kind: 'primary', onClick: () => { finish(true); modal.close(); } },
+      ],
+    });
+  });
+}
+
+function showConnectError(session, err) {
+  if (err?.code === 'host_key_mismatch') {
+    const body = document.createElement('div');
+    const desc = document.createElement('p');
+    desc.className = 'modal-desc';
+    desc.textContent = `L'empreinte présentée par ${session.host}:${session.port} ne correspond pas à celle mémorisée. La connexion a été refusée. Si le changement est légitime (réinstallation, nouvelle VM), oubliez la clé d'hôte depuis l'édition de la session.`;
+    const fingerprint = document.createElement('div');
+    fingerprint.className = 'fingerprint';
+    const expectedLabel = document.createElement('span');
+    expectedLabel.className = 'label';
+    expectedLabel.textContent = 'Empreinte attendue';
+    const gotLabel = document.createElement('span');
+    gotLabel.className = 'label';
+    gotLabel.style.marginTop = '8px';
+    gotLabel.textContent = 'Empreinte reçue';
+    fingerprint.append(expectedLabel, document.createTextNode(err.detail.expected), gotLabel, document.createTextNode(err.detail.got));
+    body.append(desc, fingerprint);
+    openModal({
+      title: "Clé d'hôte modifiée — connexion refusée",
+      content: body,
+      actions: [{ label: 'Fermer', kind: 'primary', onClick: ({ close }) => close() }],
+    });
+  } else {
+    toast(errorMessage(err), 'error', 6000);
+  }
+}
+
+// ---------- Terminal et onglets ----------
+
+function showActivePane() {
+  const hasTabs = state.tabs.size > 0;
+  el('welcome').classList.toggle('hidden', hasTabs);
+  for (const [id, tab] of state.tabs) {
+    tab.el.classList.toggle('hidden', id !== state.activeId);
+  }
+}
+
+function activateTab(id) {
+  const tab = state.tabs.get(id);
+  if (!tab) return;
+  state.activeId = id;
+  showActivePane();
+  renderTabs();
+  renderSessions();
+  updateStatus();
+  requestAnimationFrame(() => {
+    const current = state.tabs.get(id);
+    if (!current) return;
+    try { current.fit.fit(); } catch { /* onglet en cours de masquage */ }
+    if (current.status === 'connected') {
+      invoke('ssh_resize', { sessionId: id, cols: current.term.cols, rows: current.term.rows }).catch(() => {});
+    }
+    current.term.focus();
+  });
+}
+
+function disposeTab(id) {
+  const tab = state.tabs.get(id);
+  if (!tab) return;
+  if (tab.status === 'connected') {
+    tab.status = 'closing';
+    invoke('ssh_disconnect', { sessionId: id }).catch(() => {});
+  }
+  tab.observer?.disconnect();
+  try { tab.term.dispose(); } catch { /* déjà libéré */ }
+  tab.el.remove();
+  state.tabs.delete(id);
+  if (state.activeId === id) {
+    const remaining = [...state.tabs.keys()];
+    state.activeId = remaining.length ? remaining[remaining.length - 1] : null;
+    showActivePane();
+  }
+  renderTabs();
+  renderSessions();
+  updateStatus();
+}
+
+async function connectSession(session) {
+  const existing = state.tabs.get(session.id);
+  if (existing) {
+    if (existing.status === 'connected') { activateTab(session.id); return; }
+    if (existing.status === 'connecting') return;
+    disposeTab(session.id);
+  }
+
+  const id = session.id;
+  const pane = document.createElement('div');
+  pane.className = 'terminal-pane hidden';
+  const host = document.createElement('div');
+  host.className = 'terminal-host';
+  pane.appendChild(host);
+  el('terminals').appendChild(pane);
+
+  const term = new Terminal({
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', Consolas, monospace",
+    fontSize: 13,
+    lineHeight: 1.25,
+    cursorBlink: true,
+    scrollback: 5000,
+    theme: TERMINAL_THEME,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(host);
+  fit.fit();
+
+  const tab = { session, term, fit, el: pane, status: 'connecting', observer: null };
+  state.tabs.set(id, tab);
+  activateTab(id);
+
+  term.onData((data) => {
+    invoke('ssh_send', { sessionId: id, data: encodeBase64(data) }).catch(() => {});
+  });
+
+  const observer = new ResizeObserver(() => {
+    if (!state.tabs.has(id)) return;
+    try { fit.fit(); } catch { /* onglet masqué */ }
+    if (tab.status === 'connected') {
+      invoke('ssh_resize', { sessionId: id, cols: term.cols, rows: term.rows }).catch(() => {});
+    }
+  });
+  observer.observe(host);
+  tab.observer = observer;
+
+  try {
+    const result = await connectFlow({
+      session,
+      invoke,
+      askPassword: (target) => askPassword(target),
+      confirmHostKey: (detail) => confirmHostKey(session, detail),
+    });
+    if (result === null) {
+      disposeTab(id);
+      return;
+    }
+    if (!state.tabs.has(id)) {
+      invoke('ssh_disconnect', { sessionId: id }).catch(() => {});
+      return;
+    }
+    tab.status = 'connected';
+    renderTabs();
+    renderSessions();
+    updateStatus();
+    term.focus();
+  } catch (err) {
+    if (state.tabs.has(id)) disposeTab(id);
+    showConnectError(session, err);
+  }
+}
+
+function renderTabs() {
+  const bar = el('tab-bar');
+  bar.innerHTML = '';
+  for (const [id, tab] of state.tabs) {
+    const item = document.createElement('div');
+    item.className = `tab${state.activeId === id ? ' active' : ''}`;
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-selected', state.activeId === id ? 'true' : 'false');
+    item.tabIndex = 0;
+
+    const dot = document.createElement('span');
+    dot.className = `dot${dotClassForStatus(tab.status)}`;
+    const name = document.createElement('span');
+    name.className = 'tab-name';
+    name.textContent = tab.session.name;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'icon-btn sm tab-close';
+    closeBtn.title = 'Fermer la session';
+    closeBtn.setAttribute('aria-label', `Fermer ${tab.session.name}`);
+    closeBtn.innerHTML = ICONS.close;
+    closeBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      disposeTab(id);
+    });
+
+    item.append(dot, name, closeBtn);
+    item.addEventListener('click', () => activateTab(id));
+    item.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        activateTab(id);
+      }
+    });
+    bar.appendChild(item);
+  }
+}
+
+function updateStatus() {
+  const dot = el('status-dot');
+  const text = el('status-text');
+  const tab = state.activeId !== null ? state.tabs.get(state.activeId) : null;
+  if (!tab) {
+    dot.className = 'dot';
+    text.textContent = 'Aucune session active';
+    return;
+  }
+  const session = tab.session;
+  const statusClass = tab.status === 'connected' ? ' connected' : tab.status === 'connecting' ? ' connecting' : ' closed';
+  dot.className = `dot${statusClass}`;
+  const label = tab.status === 'connected' ? 'connecté' : tab.status === 'connecting' ? 'connexion…' : 'déconnecté';
+  text.textContent = `${session.name} · ${session.username}@${session.host}:${session.port} · ${label}`;
+}
+
+async function bindSshEvents() {
+  await listen('ssh://data', (event) => {
+    const payload = event.payload;
+    const tab = state.tabs.get(payload.sessionId);
+    if (tab) tab.term.write(decodeBase64ToBytes(payload.data));
+  });
+  await listen('ssh://closed', (event) => {
+    const payload = event.payload;
+    const tab = state.tabs.get(payload.sessionId);
+    if (!tab || tab.status !== 'connected') return;
+    tab.status = 'closed';
+    tab.term.write('\r\n\x1b[38;5;244m[connexion fermée]\x1b[0m\r\n');
+    renderTabs();
+    renderSessions();
+    updateStatus();
+    toast(`Session « ${tab.session.name} » déconnectée`, 'info');
+  });
+}
+
+// ---------- Bibliothèque (remplie en Task 11) ----------
+
+async function refreshLibrary() {}
+
+// ---------- Démarrage ----------
+
+function bindGlobalUi() {
+  el('btn-new-session').addEventListener('click', () => openSessionModal());
+  el('welcome-new-session').addEventListener('click', () => openSessionModal());
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (!el('context-menu').hidden) {
+      hideContextMenu();
+      return;
+    }
+    const top = modalStack[modalStack.length - 1];
+    if (top && top.dismissible) {
+      event.preventDefault();
+      top.close();
+    }
+  });
+  document.addEventListener('mousedown', (event) => {
+    const menu = el('context-menu');
+    if (!menu.hidden && !menu.contains(event.target)) hideContextMenu();
+  });
+  window.addEventListener('blur', hideContextMenu);
+  window.addEventListener('resize', hideContextMenu);
+}
+
+async function boot() {
+  bindGlobalUi();
+  try {
+    await bindSshEvents();
+  } catch (err) {
+    console.error('Écoute des événements SSH impossible', err);
+  }
+  await refreshSessions();
+  await refreshLibrary();
+}
+
+boot();
