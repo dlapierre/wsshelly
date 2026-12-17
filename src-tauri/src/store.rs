@@ -138,7 +138,7 @@ fn init_schema(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-fn now_utc() -> String {
+pub(crate) fn now_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
