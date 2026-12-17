@@ -2,6 +2,10 @@
   "name": "wsshelly",
   "private": true,
   "version": "0.1.0",
-  "scripts": { "tauri": "tauri" },
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "test": "node --test tests/frontend/"
+  },
   "devDependencies": { "@tauri-apps/cli": "^2.13.1" }
 }

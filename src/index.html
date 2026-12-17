@@ -4,9 +4,74 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>WSShelly</title>
+  <link rel="stylesheet" href="vendor/xterm/xterm.css">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <h1>WSShelly</h1>
-  <script src="app.js"></script>
+  <div id="app">
+    <aside id="sidebar">
+      <section id="sessions-panel" aria-label="Sessions">
+        <header class="panel-head">
+          <h2>Sessions</h2>
+          <button id="btn-new-session" class="icon-btn" type="button" title="Nouvelle session (Ctrl+Maj+S)" aria-label="Nouvelle session">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </header>
+        <ul id="session-list" class="session-list"></ul>
+        <p id="sessions-empty" class="empty-hint" hidden>Aucune session pour l'instant. Créez-en une pour commencer.</p>
+      </section>
+
+      <section id="library-panel" aria-label="Commandes">
+        <header class="panel-head">
+          <h2>Commandes</h2>
+          <div class="panel-actions">
+            <button id="btn-new-folder" class="icon-btn" type="button" title="Nouveau dossier" aria-label="Nouveau dossier">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg>
+            </button>
+            <button id="btn-new-command" class="icon-btn" type="button" title="Nouvelle commande (Ctrl+Maj+N)" aria-label="Nouvelle commande">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+        </header>
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+          <input id="command-search" type="search" placeholder="Rechercher (Ctrl+F)" aria-label="Rechercher une commande" autocomplete="off" spellcheck="false">
+        </div>
+        <div id="tag-filters" class="tag-filters" aria-label="Filtres par tag"></div>
+        <div class="library-toolbar">
+          <button id="filter-favorites" class="chip-btn" type="button" aria-pressed="false">★ Favoris</button>
+          <button id="btn-clear-filters" class="chip-btn" type="button" hidden>Effacer les filtres</button>
+        </div>
+        <div id="folder-tree" class="folder-tree"></div>
+        <ul id="command-list" class="command-list"></ul>
+        <p id="commands-empty" class="empty-hint" hidden></p>
+      </section>
+    </aside>
+
+    <main id="workspace">
+      <div id="tab-bar" class="tab-bar" role="tablist" aria-label="Sessions ouvertes"></div>
+      <div id="terminal-area">
+        <div id="welcome" class="welcome">
+          <div class="welcome-mark" aria-hidden="true">&gt;_</div>
+          <h1>WSShelly</h1>
+          <p>Administrez vos VM Linux en SSH, sans quitter votre poste.</p>
+          <button id="welcome-new-session" class="btn primary" type="button">Nouvelle session</button>
+        </div>
+        <div id="terminals" class="terminals"></div>
+      </div>
+      <footer id="status-bar">
+        <span id="status-connection"><span id="status-dot" class="dot"></span><span id="status-text">Aucune session active</span></span>
+        <span id="status-hint">Clic : exécuter · Ctrl+clic : insérer</span>
+      </footer>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" aria-live="polite"></div>
+  <div id="context-menu" class="context-menu" hidden></div>
+
+  <script src="vendor/xterm/xterm.js"></script>
+  <script src="vendor/xterm/addon-fit.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

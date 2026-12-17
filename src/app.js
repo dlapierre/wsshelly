@@ -1,2 +1,1 @@
-// Squelette — remplacé en Task 9/10.
-console.log('WSShelly');
+// Logique de l'interface : écrite en Tasks 10 et 11.
