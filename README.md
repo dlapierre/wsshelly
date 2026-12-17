@@ -5,6 +5,23 @@ enregistrées (hôte/IP, port, utilisateur, mot de passe chiffré), terminal int
 multi-onglets, et bibliothèque de commandes prêtes à l'emploi rangées en dossiers,
 tags et favoris, exécutables d'un clic.
 
+Rust + Tauri v2 · WebView2 · xterm.js embarqué · SQLite · chiffrement DPAPI · aucune
+ressource distante.
+
+## Sommaire
+
+- [Fonctionnalités](#fonctionnalités)
+- [Sécurité](#sécurité)
+- [Prérequis de build](#prérequis-de-build)
+- [Build et lancement](#build-et-lancement)
+- [Tests](#tests)
+- [Utilisation](#utilisation)
+- [Données](#données)
+- [Développement](#développement)
+- [Dépannage](#dépannage)
+- [Limites connues](#limites-connues)
+- [Documentation](#documentation)
+
 ## Fonctionnalités
 
 - **Sessions** : créer, modifier, dupliquer, supprimer une session (nom, hôte, port 22
@@ -57,16 +74,13 @@ tags et favoris, exécutables d'un clic.
 
 - Windows 10/11 x64, WebView2 Runtime (présent par défaut sur Windows 11 et Windows 10
   à jour).
-- Rust stable (`rustup`, https://rustup.rs).
+- Rust stable (`rustup`, <https://rustup.rs>).
 - Un éditeur de liens :
   - **recommandé** : Visual Studio Build Tools avec la charge de travail
     « Développement Desktop en C++ » (toolchain `stable-x86_64-pc-windows-msvc`) ;
   - **repli sans droits admin** : MinGW-w64 portable (UCRT) + toolchain
-    `stable-x86_64-pc-windows-gnu`, `mingw64\bin` dans le `PATH`, et un fichier
-    `src-tauri/.cargo/config.toml` pointant `linker`, `ar`, `CC_x86_64_pc_windows_gnu`
-    et `AR_x86_64_pc_windows_gnu` vers ce MinGW (c'est la configuration utilisée sur
-    le poste de développement : chemins dans `C:/Users/David/AppData/Local/wsshelly-tools/mingw64/bin`,
-    à adapter sur un autre poste ou à supprimer avec une toolchain MSVC).
+    `stable-x86_64-pc-windows-gnu`, `mingw64\bin` dans le `PATH`, et un fichier local
+    non versionné `src-tauri/.cargo/config.toml` (voir [Dépannage](#dépannage)).
 - Node.js 20+ (uniquement pour la CLI Tauri `@tauri-apps/cli` et les tests frontend).
 
 ## Build et lancement
@@ -79,8 +93,7 @@ npx tauri build
 L'exécutable autonome est produit dans `src-tauri/target/release/wsshelly.exe` et se
 lance sans installation.
 
-Développement : `npx tauri dev` (nécessite `mingw64\bin` et `%USERPROFILE%\.cargo\bin`
-dans le `PATH` avec le repli MinGW).
+Développement : `npx tauri dev`.
 
 ## Tests
 
@@ -89,9 +102,14 @@ cd src-tauri; cargo test        # backend : DPAPI, SQLite, bibliothèque, SSH lo
 cd ..; npm test                 # frontend : helpers purs, contrat Rust↔JS, câblage app.js (15 tests, node --test)
 ```
 
-Les tests SSH démarrent un vrai serveur russh en boucle locale (authentification par
-mot de passe, clé d'hôte générée) : clé inconnue, acceptation, clé connue, clé
-modifiée, mauvais mot de passe, flux d'octets bruts, insertion/exécution, déconnexion.
+- Les tests SSH démarrent un vrai serveur russh en boucle locale (authentification par
+  mot de passe, clé d'hôte générée) : clé inconnue, acceptation, clé connue, clé
+  modifiée, mauvais mot de passe, flux d'octets bruts, insertion/exécution, déconnexion,
+  génération de connexion face à un `Closed` retardé.
+- Côté frontend, `tests/frontend/contract.test.mjs` vérifie statiquement que chaque
+  `invoke('…', args)` fournit exactement les arguments requis par sa commande Tauri, et
+  `tests/frontend/app-wiring.test.mjs` garde les points sensibles de `src/app.js`
+  (taille du PTY, gardes clavier, duplication de session).
 
 ## Utilisation
 
@@ -125,6 +143,95 @@ modifiée, mauvais mot de passe, flux d'octets bruts, insertion/exécution, déc
   d'hôte connues, dossiers, commandes, tags).
 - Supprimer ce fichier réinitialise l'application.
 
+## Développement
+
+### Structure du projet
+
+```
+WSShelly/
+├─ src/                          frontend statique (aucun bundler)
+│  ├─ index.html                 structure de l'interface
+│  ├─ styles.css                 design system (tokens, composants, thèmes)
+│  ├─ app.js                     état, rendu, événements Tauri, terminal xterm.js
+│  ├─ lib.js                     fonctions pures testées sous Node
+│  └─ vendor/xterm/              xterm.js 6.0 + addon-fit 0.11 embarqués
+├─ src-tauri/                    backend Rust (crate wsshelly)
+│  ├─ src/main.rs                point d'entrée binaire
+│  ├─ src/lib.rs                 AppState, pont d'événements, commandes Tauri
+│  ├─ src/error.rs               AppError sérialisé { code, detail }
+│  ├─ src/secrets.rs             chiffrement / déchiffrement DPAPI
+│  ├─ src/store.rs               SQLite : schéma, sessions, known_hosts
+│  ├─ src/library.rs             dossiers, commandes, tags, recherche
+│  ├─ src/ssh.rs                 client russh : connexion, PTY, shell, gestionnaire
+│  ├─ capabilities/default.json  permissions Tauri minimales (core:default)
+│  └─ tauri.conf.json            fenêtre, CSP, configuration
+├─ tests/frontend/               tests node:test (helpers, contrat, câblage)
+└─ docs/superpowers/             conception et plan d'implémentation
+```
+
+### Architecture
+
+- Le **backend Rust** détient toutes les données et tous les secrets. Les commandes
+  Tauri exposées à l'interface sont : sessions (`list_sessions`, `save_session`,
+  `duplicate_session`, `delete_session`, `forget_host_key`), SSH (`ssh_connect`,
+  `ssh_disconnect`, `ssh_send`, `ssh_resize`, `ssh_run`) et bibliothèque
+  (`list_library`, `save_folder`, `delete_folder`, `save_command`, `delete_command`,
+  `duplicate_command`, `set_favorite`).
+- Le **terminal** circule en binaire : russh → `Vec<u8>` → base64 → événement
+  `ssh://data` → `Uint8Array` → xterm.js. La saisie suit le chemin inverse
+  (`ssh_send`). La fermeture est signalée par `ssh://closed`.
+- Chaque connexion SSH porte une **génération** : les événements d'une connexion
+  remplacée (même identifiant de session) sont ignorés par le pont, ce qui évite
+  qu'un `Closed` retardé ne coupe la nouvelle connexion.
+- Le **contrat JSON** entre Rust et JS est en `camelCase` partout.
+- La bibliothèque SQLite (`sessions`, `folders`, `commands`, `tags`, `command_tags`,
+  `known_hosts`) est créée au démarrage dans `%APPDATA%\WSShelly\wsshelly.db`.
+
+### Modifier le code
+
+1. Modifier le code concerné ; ajouter ou adapter le test correspondant.
+2. `cd src-tauri; cargo test` puis `npm test`.
+3. `npx tauri build` pour régénérer l'exécutable.
+
+Les documents de conception et le plan d'implémentation détaillé (interfaces, tests,
+décisions) sont dans [`docs/superpowers/`](docs/superpowers/).
+
+## Dépannage
+
+- **`link.exe not found` / erreur de liaison avec la toolchain MSVC** : installez
+  Visual Studio Build Tools avec la charge de travail C++ (voir Prérequis), ou passez
+  au repli MinGW ci-dessous.
+- **Repli MinGW-w64 (sans droits admin)** :
+  1. téléchargez une archive winlibs MinGW-w64 x86_64 UCRT et extrayez-la (par ex.
+     dans `%LOCALAPPDATA%\wsshelly-tools\mingw64`) ;
+  2. `rustup toolchain install stable-x86_64-pc-windows-gnu` puis
+     `rustup default stable-x86_64-pc-windows-gnu` ;
+  3. ajoutez `…\mingw64\bin` et `%USERPROFILE%\.cargo\bin` au `PATH` ;
+  4. créez `src-tauri/.cargo/config.toml` (ignoré par git) en adaptant les chemins :
+
+     ```toml
+     [target.x86_64-pc-windows-gnu]
+     linker = "C:/Users/<vous>/AppData/Local/wsshelly-tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+     ar = "C:/Users/<vous>/AppData/Local/wsshelly-tools/mingw64/bin/ar.exe"
+
+     [env]
+     CC_x86_64_pc_windows_gnu = "C:/Users/<vous>/AppData/Local/wsshelly-tools/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+     AR_x86_64_pc_windows_gnu = "C:/Users/<vous>/AppData/Local/wsshelly-tools/mingw64/bin/ar.exe"
+     ```
+
+  Avec cette toolchain, `crate-type = ["rlib"]` est utilisé dans `src-tauri/Cargo.toml`
+  (ld GNU échoue sur la cdylib du gabarit Tauri, inutile pour une application bureau).
+  Un avertissement d'édition de liens `.rsrc merge failure` peut apparaître pendant
+  les tests : sans conséquence.
+- **La fenêtre s'ouvre mais reste blanche** : vérifiez que le WebView2 Runtime est
+  installé (il l'est par défaut sur Windows 11).
+- **« Authentification refusée par le serveur »** : le mot de passe enregistré n'est
+  pas le bon ; modifiez la session pour saisir le bon mot de passe (ou cochez
+  « Supprimer le mot de passe enregistré » pour qu'il soit redemandé).
+- **« Clé d'hôte modifiée — connexion refusée »** : l'empreinte du serveur a changé.
+  Vérifiez l'identité de la machine ; si le changement est légitime, « Oublier la clé
+  d'hôte » depuis l'édition de la session.
+
 ## Limites connues
 
 - Authentification par **mot de passe uniquement** (pas de clé privée SSH ni d'agent).
@@ -133,5 +240,16 @@ modifiée, mauvais mot de passe, flux d'octets bruts, insertion/exécution, déc
 - Application mono-poste, mono-utilisateur (compte Windows courant), sans
   synchronisation ni import/export.
 - Les certificats de clé d'hôte ne sont pas pris en charge (clés publiques seules).
-- Pas de repli clavier-interactif testé contre un serveur réel (implémenté, couvert
-  indirectement par le flux mot de passe).
+- Le repli clavier-interactif est implémenté mais n'a pas été testé contre un serveur
+  réel (couvert indirectement par le flux mot de passe).
+- Améliorations mineures différées après revue : voir les points listés dans le
+  compte rendu de revue (déchiffrement superflu dans deux cas, fermeture du menu
+  contextuel à la molette, minuterie de recherche, tri des commandes avec le collateur
+  français, raccourcis globaux pendant une modale).
+
+## Documentation
+
+- [Conception](docs/superpowers/specs/2026-12-17-wsshelly-design.md) : intention,
+  objectifs, sécurité, modèle de données, interface, direction visuelle.
+- [Plan d'implémentation](docs/superpowers/plans/2026-12-17-wsshelly.md) : tâches,
+  interfaces exactes, tests et critères de vérification.
